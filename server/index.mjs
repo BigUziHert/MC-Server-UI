@@ -1274,20 +1274,23 @@ export async function createPanel(options = {}) {
       processHandle = child;
       // Keep the owned tree separately: a launcher can exit while a failed
       // termination still needs verification or a retry against its children.
-      terminationTarget = {
-        child,
-        tree:
-          process.platform === "win32"
-            ? (options.createWindowsProcessTree ?? createWindowsProcessTree)(
-                child,
-                {
-                  startedAt: spawnedAt,
-                  timeoutMs: options.forceStopTimeoutMs ?? 5000,
-                  spawnProcess: options.spawnProcess,
-                },
-              )
-            : undefined,
-      };
+      const tree =
+        process.platform === "win32"
+          ? (options.createWindowsProcessTree ?? createWindowsProcessTree)(
+              child,
+              {
+                startedAt: spawnedAt,
+                timeoutMs: options.forceStopTimeoutMs ?? 5000,
+                spawnProcess: options.spawnProcess,
+              },
+            )
+          : undefined;
+      terminationTarget = { child, tree };
+      // Record the tree while its launcher is alive: now, once the server is
+      // ready, and when a stop begins. Force Stop then still recognizes the
+      // server process if a launcher such as run.bat exits before it.
+      const rememberTree = () => void tree?.observe?.();
+      rememberTree();
       startupMetadata = {
         ...metadataFor(configuration, detectedStartup),
         ...(detectedStartup.gameVersion
@@ -1309,6 +1312,9 @@ export async function createPanel(options = {}) {
         onShutdownStarted: () => {
           if (processHandle !== child) return;
           clearTimeout(stopTimer);
+          // A stop typed in game or at the server console begins here. A stop
+          // requested by the panel already refreshed the tree.
+          if (status !== "stopping") rememberTree();
           status = "stopping";
           clearPlayers();
         },
@@ -1339,6 +1345,7 @@ export async function createPanel(options = {}) {
         if (!listening) return;
         becameReady = true;
         status = "running";
+        rememberTree();
         void lifecycleAudit(
           restarting ? "Server restarted" : "Server started",
           `${configuration.name} is ready to accept players.`,
@@ -1572,6 +1579,9 @@ export async function createPanel(options = {}) {
       const child = processHandle;
       const stop = processStop;
       processStopActor = requestActor.getStore() ?? "Local administrator";
+      // Refresh the remembered tree before the launcher can exit.
+      if (terminationTarget?.child === child)
+        void terminationTarget.tree?.observe?.();
       // Bound an unresponsive wrapper, but never interrupt Minecraft after it
       // confirms graceful shutdown. A trailing batch pause is handled on stdout.
       if (["script", "executable"].includes(configuration.launchType)) {

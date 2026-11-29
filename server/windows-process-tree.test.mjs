@@ -244,6 +244,142 @@ test("a root outside the spawn interval is never killed", async () => {
   f.tracker.dispose();
 });
 
+test("a live root is identified when Windows and Date.now() disagree by milliseconds", async () => {
+  // Windows stamps creation times with the kernel clock, while Date.now()
+  // drifts between V8's once-a-minute resynchronizations. A root still held
+  // open by Node cannot have a recycled PID, so it may fall slightly outside
+  // the Date.now() interval around spawn() (1000..1001 here).
+  for (const rootBorn of [996, 1003]) {
+    const f = fixture();
+    f.setRows([
+      row(100, 50, rootBorn),
+      row(101, 100, 1100),
+      row(102, 101, 1200),
+    ]);
+    await f.tracker.terminate();
+    assert.deepEqual(f.kills, [[102, 101, 100]]);
+    f.tracker.dispose();
+  }
+});
+
+test("a snapshot answered after exit still needs the exact spawn interval for the root", async () => {
+  // After exit the PID may already belong to a new process, so a root born
+  // after spawn() returned is never adopted, however close the times are.
+  let f;
+  f = fixture({
+    readSnapshot: async () => {
+      f.child.emit("exit", 0);
+      return [row(100, 50, 1003), row(101, 100, 1100)];
+    },
+  });
+  await assert.rejects(
+    f.tracker.terminate(),
+    /exited before its process tree could be identified/,
+  );
+  assert.deepEqual(f.kills, []);
+  f.tracker.dispose();
+});
+
+test("launcher exits before Force Stop while its child keeps running", async () => {
+  // Without an earlier observation the orphaned children cannot be proven to
+  // belong to the server, so nothing is stopped and nothing is confirmed.
+  const unobserved = fixture();
+  unobserved.child.emit("exit", 0);
+  unobserved.setRows([row(101, 100, 1100), row(102, 101, 1200)]);
+  await assert.rejects(
+    unobserved.tracker.terminate(),
+    /exited before its process tree could be identified/,
+  );
+  assert.deepEqual(unobserved.kills, []);
+  unobserved.tracker.dispose();
+
+  // The panel observes the tree while the launcher is alive (at start, once
+  // running, and when a stop begins). Its server process stays owned after
+  // the launcher exits, and Force Stop never targets the launcher's PID.
+  const f = fixture();
+  await f.tracker.observe();
+  assert.deepEqual(f.kills, []);
+  f.child.emit("exit", 0);
+  f.setRows([row(101, 100, 1100), row(102, 101, 1200)]);
+  await f.tracker.terminate();
+  assert.deepEqual(f.kills, [[102, 101]]);
+  f.tracker.dispose();
+});
+
+test("observations share a waiting snapshot, never overlap Force Stop, and ignore failures", async () => {
+  let rows = [row(100, 50, 1000), row(101, 100, 1100), row(102, 101, 1200)];
+  const kills = [];
+  let reads = 0,
+    active = 0,
+    peak = 0,
+    release;
+  const f = fixture({
+    readSnapshot: async () => {
+      const read = ++reads;
+      peak = Math.max(peak, ++active);
+      try {
+        if (read === 1) await new Promise((resolve) => (release = resolve));
+        if (read === 2) throw new Error("CIM unavailable");
+        return rows;
+      } finally {
+        active--;
+      }
+    },
+    killProcesses: async (identities) => {
+      kills.push(identities.map((identity) => identity.pid));
+      rows = [];
+    },
+  });
+  const first = f.tracker.observe();
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  // The running snapshot may predate these requests, so they get a new one,
+  // which they share while it waits.
+  const second = f.tracker.observe();
+  assert.equal(f.tracker.observe(), second);
+  assert.notEqual(first, second);
+  const stopped = f.tracker.terminate();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(reads, 1);
+  release();
+  assert.equal(await first, undefined);
+  assert.equal(await second, undefined, "a failed observation never rejects");
+  await stopped;
+  assert.equal(peak, 1);
+  assert.equal(reads, 4);
+  assert.deepEqual(kills, [[102, 101, 100]]);
+  f.tracker.dispose();
+  await f.tracker.observe();
+  assert.equal(reads, 4, "a disposed tree takes no more snapshots");
+});
+
+test("a launcher child stamped just after Node reported the exit stays protected", async () => {
+  // Node's exit time is a Date.now() reading. A child stamped by Windows a
+  // moment later may still be the launcher's own, so it blocks confirmation
+  // (and is never killed) instead of being dismissed as a recycled PID's child.
+  let rows = [row(100, 50, 1000), row(101, 100, 1100), row(102, 101, 1200)];
+  const kills = [];
+  const f = fixture({
+    readSnapshot: async () => rows,
+    killProcesses: async (identities) => {
+      const killed = new Set(identities.map((identity) => identity.pid));
+      kills.push([...killed]);
+      rows = rows.filter((row) => !killed.has(row.pid));
+    },
+  });
+  await f.tracker.observe();
+  f.child.emit("exit", 0); // Recorded at 2001 by the fixture clock.
+  rows = [row(101, 100, 1100), row(102, 101, 1200), row(106, 100, 2003)];
+  await assert.rejects(
+    f.tracker.terminate(),
+    /could not be safely identified \(PID 106\)/,
+  );
+  assert.deepEqual(kills, [[102, 101]]);
+  rows = [];
+  await f.tracker.terminate();
+  assert.deepEqual(kills, [[102, 101]]);
+  f.tracker.dispose();
+});
+
 test("helper commands are hidden, bounded, and hold a handle before identity checking", async () => {
   const scripts = [];
   const helpers = [];
