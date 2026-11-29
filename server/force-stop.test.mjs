@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
 import { createPanel, terminateProcessTree } from "./index.mjs";
 import { createWindowsProcessTree } from "./windows-process-tree.mjs";
+import { snapshot as diagSnapshot, birthMs as diagBirthMs } from "../diag/lib.mjs";
 
 const json = (body) => ({ method: "POST", body: JSON.stringify(body) });
 async function eventually(check) {
@@ -353,6 +354,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       { windowsHide: true, stdio: "ignore" },
     );
     let child;
+    const trace = { snapshots: [] };
     const panel = await createPanel({
       dataDir: path.join(root, "panel"),
       serverDir,
@@ -371,6 +373,39 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       spawnServer: (...args) => {
         child = spawn(...args);
         return child;
+      },
+      createWindowsProcessTree: (tracked, settings) => {
+        trace.startedAt = settings.startedAt;
+        trace.trackerAt = Date.now();
+        trace.pid = tracked.pid;
+        tracked.once("exit", (code, signal) => {
+          trace.exit = { at: Date.now() - trace.startedAt, code, signal };
+        });
+        return createWindowsProcessTree(tracked, {
+          ...settings,
+          readSnapshot: async () => {
+            const began = Date.now();
+            const exitedBefore = Boolean(trace.exit);
+            const rows = (await diagSnapshot()).map(({ name, ...row }) => row);
+            const rootRow = rows.find((row) => row.pid === tracked.pid);
+            trace.snapshots.push({
+              began: began - trace.startedAt,
+              ended: Date.now() - trace.startedAt,
+              exitedBefore,
+              exitedAfter: Boolean(trace.exit),
+              root: rootRow
+                ? {
+                    birthMinusStartedAt: diagBirthMs(rootRow) - trace.startedAt,
+                    trackerPlus1MinusBirth:
+                      trace.trackerAt + 1 - diagBirthMs(rootRow),
+                  }
+                : null,
+              children: rows.filter((row) => row.parentPid === tracked.pid)
+                .length,
+            });
+            return rows;
+          },
+        });
       },
     });
     const listener = await new Promise((resolve) => {
@@ -455,6 +490,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         `Force Stop attempt ${attempt} returned 503:\n${await panelLog()}`,
       );
     }
+    t.diagnostic(`trace ${JSON.stringify(trace)}`);
+    console.log(`DIAGTRACE ${forced.status} ${JSON.stringify(trace)}`);
     assert.equal(
       forced.status,
       200,

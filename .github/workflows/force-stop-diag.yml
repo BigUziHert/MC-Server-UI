@@ -39,5 +39,21 @@ jobs:
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run diagnostics
-        run: node diag/force-stop-diag.mjs
+      - name: Prepare desktop resources and build
+        run: |
+          pnpm desktop:prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm build
+
+      - name: Run the unit test suite twice beside a clock monitor
+        run: |
+          $monitor = Start-Process -FilePath node -ArgumentList 'diag/clock-monitor.mjs','480000' -NoNewWindow -PassThru -RedirectStandardOutput monitor.log
+          for ($i = 1; $i -le 2; $i++) {
+            pnpm test *> "test-$i.log"
+            Write-Output "=== suite $i exit $LASTEXITCODE"
+            Select-String -Path "test-$i.log" -Pattern 'DIAGTRACE|real Windows|^\s*✖|ℹ (tests|pass|fail|cancelled) ' | ForEach-Object { $_.Line }
+          }
+          Stop-Process -Id $monitor.Id -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          Write-Output "=== monitor"
+          Get-Content monitor.log
