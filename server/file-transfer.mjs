@@ -61,6 +61,10 @@ const identity = (a, b) =>
   a.ino === b.ino &&
   a.dev === b.dev &&
   a.birthtimeNs === b.birthtimeNs;
+// Copies get the source's times rounded to the nearest millisecond, as with
+// Number stats. A bigint stat's Date drops the fraction instead, and repeated
+// copies could then lose a millisecond each time.
+const timeOf = (ns) => new Date(Math.round(Number(ns) / 1e6));
 const unchangedFile = (a, b) =>
   identity(a, b) &&
   a.isFile() &&
@@ -568,7 +572,11 @@ export async function copyServerFiles({
             result.copiedDirectories++;
             const to = await target(row.destinationRelative);
             await io.chmod(to, Number(row.stat.mode) & 0o777);
-            await io.utimes(to, row.stat.atime, row.stat.mtime);
+            await io.utimes(
+              to,
+              timeOf(row.stat.atimeNs),
+              timeOf(row.stat.mtimeNs),
+            );
           } else {
             await removeClaimedFile(
               from,
@@ -775,7 +783,10 @@ export async function copyServerFiles({
           await assertAccess();
           await checkDestination();
           await output.chmod(Number(row.stat.mode) & 0o777);
-          await output.utimes(row.stat.atime, row.stat.mtime);
+          await output.utimes(
+            timeOf(row.stat.atimeNs),
+            timeOf(row.stat.mtimeNs),
+          );
           await output.sync();
         } catch (cause) {
           await output?.close();
@@ -817,7 +828,7 @@ export async function copyServerFiles({
       await assertAccess();
       const to = await target(row.destinationRelative);
       await io.chmod(to, Number(row.stat.mode) & 0o777);
-      await io.utimes(to, row.stat.atime, row.stat.mtime);
+      await io.utimes(to, timeOf(row.stat.atimeNs), timeOf(row.stat.mtimeNs));
     }
     return result;
   } catch (cause) {

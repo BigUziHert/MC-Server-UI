@@ -789,8 +789,9 @@ test("cut rollback keeps a replacement whose file ID rounds to the link's Number
     let targetChecks = 0;
     let retained;
     // Report the moved file and its replacement with those Windows values.
-    const modeled = (stat) => {
-      const real = BigInt(stat.ino);
+    // Files are recognized by an exact lookup of their own, so the model also
+    // holds where Number stats already round the real IDs.
+    const modeled = (stat, real) => {
       const id =
         real === moved
           ? linkId
@@ -823,12 +824,13 @@ test("cut rollback keeps a replacement whose file ID rounds to the link's Number
           },
           lstat: async (target, options) => {
             const stat = await fs.lstat(target, options);
+            const real = (await fs.lstat(target, { bigint: true })).ino;
             if (target === destination && ++targetChecks === 2) {
               await fs.unlink(destination);
               await fs.writeFile(destination, "replacement destination");
               replacement = (await fs.lstat(destination, { bigint: true })).ino;
             }
-            return modeled(stat);
+            return modeled(stat, real);
           },
           rename: async (from, to) => {
             await fs.rename(from, to);
@@ -857,6 +859,41 @@ test("cut rollback keeps a replacement whose file ID rounds to the link's Number
         await fs.readFile(path.join(f.sourceDir, name), "utf8"),
         name,
       );
+  }
+});
+
+test("copies and moves keep times to the nearest millisecond without drifting", async (t) => {
+  // 0.7 ms past a millisecond. A bigint stat's Date would drop it.
+  const seconds = 1730000000.1237;
+  const nearest = Math.round(seconds * 1000);
+  for (const mode of ["copy", "move"]) {
+    const f = await fixture(t);
+    const source = path.join(f.sourceDir, "pack", "level.dat");
+    await fs.mkdir(path.dirname(source));
+    await fs.writeFile(source, "world data");
+    await fs.utimes(source, seconds, seconds);
+    await fs.utimes(path.dirname(source), seconds, seconds);
+    const exact = (await fs.stat(source)).mtimeMs;
+    if (Math.round(exact) !== nearest || exact === nearest) {
+      t.diagnostic("This filesystem does not keep sub-millisecond times.");
+      continue;
+    }
+    if (mode === "move") await fs.mkdir(path.join(f.sourceDir, "moved"));
+    await f.copy({
+      paths: ["pack"],
+      ...(mode === "move"
+        ? { serverDir: f.sourceDir, mode, destinationPath: "moved" }
+        : {}),
+    });
+    const root =
+      mode === "move" ? path.join(f.sourceDir, "moved") : f.serverDir;
+    // A moved file is the same file, so it keeps its exact time. Written
+    // copies and recreated folders get the time to the nearest millisecond.
+    assert.equal(
+      (await fs.stat(path.join(root, "pack", "level.dat"))).mtimeMs,
+      mode === "move" ? exact : nearest,
+    );
+    assert.equal((await fs.stat(path.join(root, "pack"))).mtimeMs, nearest);
   }
 });
 
