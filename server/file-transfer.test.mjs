@@ -477,9 +477,9 @@ test("cut rejects cross-server, cross-drive, self and conflicting destinations b
       ...options,
       fileSystem: {
         ...fs,
-        lstat: async (target) => {
-          const stat = await fs.lstat(target);
-          if (target === path.join(f.sourceDir, "proof.txt")) stat.dev += 1;
+        lstat: async (target, options) => {
+          const stat = await fs.lstat(target, options);
+          if (target === path.join(f.sourceDir, "proof.txt")) stat.dev += 1n;
           return stat;
         },
       },
@@ -670,8 +670,8 @@ test("cut preserves a replacement inserted after final source verification", asy
         destinationPath: "destination",
         fileSystem: {
           ...fs,
-          lstat: async (target) => {
-            const stat = await fs.lstat(target);
+          lstat: async (target, options) => {
+            const stat = await fs.lstat(target, options);
             if (target === destination && ++targetChecks === 3) {
               // Publication and the whole-selection check have completed.
               // The source was just verified, but its path is still mutable.
@@ -730,8 +730,8 @@ test("cut rollback preserves destination replacements and reports retained recov
               throw new Error("publication failed");
             await fs.link(from, to);
           },
-          lstat: async (target) => {
-            const stat = await fs.lstat(target);
+          lstat: async (target, options) => {
+            const stat = await fs.lstat(target, options);
             if (target === destination && ++targetChecks === 2) {
               await fs.unlink(destination);
               await fs.writeFile(destination, "replacement destination");
@@ -764,6 +764,98 @@ test("cut rollback preserves destination replacements and reports retained recov
       assert.equal(
         await fs.readFile(retained, "utf8"),
         "replacement destination",
+      );
+  }
+});
+
+test("cut rollback keeps a replacement whose file ID rounds to the link's Number ID with a retained creation time", async (t) => {
+  // NTFS gives a file created under a just-removed name that name's creation
+  // time, and file IDs above 2^53 round to the same Number. Windows CI hit
+  // both: the rollback took the replacement for its own link and deleted it.
+  const linkId = 9007199254740992n,
+    replacementId = linkId + 1n;
+  assert.equal(Number(linkId), Number(replacementId));
+  const creationNs = 1730000000000000000n;
+  for (const conflictingRestore of [false, true]) {
+    const f = await fixture(t);
+    await fs.mkdir(path.join(f.sourceDir, "destination"));
+    for (const name of ["a.txt", "b.txt"])
+      await fs.writeFile(path.join(f.sourceDir, name), name);
+    const moved = (
+      await fs.lstat(path.join(f.sourceDir, "a.txt"), { bigint: true })
+    ).ino;
+    const destination = path.join(f.sourceDir, "destination", "a.txt");
+    let replacement;
+    let targetChecks = 0;
+    let retained;
+    // Report the moved file and its replacement with those Windows values.
+    const modeled = (stat) => {
+      const real = BigInt(stat.ino);
+      const id =
+        real === moved
+          ? linkId
+          : real === replacement
+            ? replacementId
+            : undefined;
+      if (id === undefined) return stat;
+      if (typeof stat.ino === "bigint") {
+        stat.ino = id;
+        stat.birthtimeNs = creationNs;
+        stat.birthtimeMs = creationNs / 1000000n;
+      } else {
+        stat.ino = Number(id);
+        stat.birthtimeMs = Number(creationNs) / 1000000;
+      }
+      return stat;
+    };
+    await assert.rejects(
+      f.copy({
+        serverDir: f.sourceDir,
+        mode: "move",
+        paths: ["a.txt", "b.txt"],
+        destinationPath: "destination",
+        fileSystem: {
+          ...fs,
+          link: async (from, to) => {
+            if (from === path.join(f.sourceDir, "b.txt"))
+              throw new Error("publication failed");
+            await fs.link(from, to);
+          },
+          lstat: async (target, options) => {
+            const stat = await fs.lstat(target, options);
+            if (target === destination && ++targetChecks === 2) {
+              await fs.unlink(destination);
+              await fs.writeFile(destination, "replacement destination");
+              replacement = (await fs.lstat(destination, { bigint: true })).ino;
+            }
+            return modeled(stat);
+          },
+          rename: async (from, to) => {
+            await fs.rename(from, to);
+            if (from === destination && conflictingRestore) {
+              retained = to;
+              await fs.writeFile(destination, "newer destination");
+            }
+          },
+        },
+      }),
+      conflictingRestore
+        ? /Destination data was retained/
+        : /publication failed/,
+    );
+    assert.equal(
+      await fs.readFile(destination, "utf8"),
+      conflictingRestore ? "newer destination" : "replacement destination",
+    );
+    if (conflictingRestore)
+      assert.equal(
+        await fs.readFile(retained, "utf8"),
+        "replacement destination",
+      );
+    for (const name of ["a.txt", "b.txt"])
+      assert.equal(
+        await fs.readFile(path.join(f.sourceDir, name), "utf8"),
+        name,
       );
   }
 });
@@ -877,7 +969,7 @@ test("source changes or revoked access remove only the incomplete new file and p
             const handle = await open(...args);
             if (args[0] !== source || args[1] !== "r") return handle;
             return {
-              stat: () => handle.stat(),
+              stat: (...options) => handle.stat(...options),
               close: () => handle.close(),
               read: async (...readArgs) => {
                 const result = await handle.read(...readArgs);
@@ -1304,7 +1396,7 @@ test("cross-server copy holds both runtimes through disconnect and graceful shut
       const handle = await open(...args);
       if (args[0] !== file || args[1] !== "r") return handle;
       return {
-        stat: () => handle.stat(),
+        stat: (...options) => handle.stat(...options),
         close: () => handle.close(),
         read: async (...readArgs) => {
           if (++reads === 2) {

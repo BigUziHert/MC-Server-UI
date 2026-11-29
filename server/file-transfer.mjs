@@ -50,14 +50,23 @@ async function publishUpload(io, temporary, destination) {
 
 const failure = (status, message) =>
   Object.assign(new Error(message), { status });
+// Windows file IDs can exceed Number's exact range, and a file created under a
+// recently removed name keeps that name's creation time (NTFS tunneling). A
+// same-named replacement could then look identical to the file it replaced, and
+// a rollback would delete it as its own. Every identity here uses exact stats;
+// stats without exact IDs never match.
+const EXACT = { bigint: true };
 const identity = (a, b) =>
-  a.ino === b.ino && a.dev === b.dev && a.birthtimeMs === b.birthtimeMs;
+  typeof a.ino === "bigint" &&
+  a.ino === b.ino &&
+  a.dev === b.dev &&
+  a.birthtimeNs === b.birthtimeNs;
 const unchangedFile = (a, b) =>
   identity(a, b) &&
   a.isFile() &&
   !a.isSymbolicLink() &&
   a.size === b.size &&
-  a.mtimeMs === b.mtimeMs;
+  a.mtimeNs === b.mtimeNs;
 const notify = (observer, update) => {
   try {
     observer?.(update);
@@ -90,7 +99,7 @@ const inside = (parent, child) =>
   key(child) === key(parent) || key(child).startsWith(`${key(parent)}/`);
 const statOrNull = async (io, target) => {
   try {
-    return await io.lstat(target);
+    return await io.lstat(target, EXACT);
   } catch (cause) {
     if (cause.code === "ENOENT") return null;
     throw cause;
@@ -98,12 +107,12 @@ const statOrNull = async (io, target) => {
 };
 
 async function boundary(root, safePath, io) {
-  const expected = await io.lstat(root);
+  const expected = await io.lstat(root, EXACT);
   const canonical = await io.realpath(root);
   if (!expected.isDirectory() || expected.isSymbolicLink())
     throw failure(409, "The server folder is unavailable or changed.");
   const check = async () => {
-    const current = await io.lstat(root);
+    const current = await io.lstat(root, EXACT);
     if (
       !current.isDirectory() ||
       current.isSymbolicLink() ||
@@ -137,11 +146,11 @@ async function renameFolder(
     if (!caseOnly && process.platform !== "win32") {
       const to = await resolve(renamed);
       await io.mkdir(to, { mode: 0o700 });
-      reservation = await io.lstat(to);
+      reservation = await io.lstat(to, EXACT);
     }
     const from = await resolve(relative);
     const destination = await resolve(renamed);
-    const source = await io.lstat(from);
+    const source = await io.lstat(from, EXACT);
     if (!source.isDirectory() || !identity(source, original))
       throw failure(
         409,
@@ -239,7 +248,7 @@ export async function copyServerFiles({
     const source = await boundary(sourceDir, safePath, io);
     const target = await boundary(serverDir, safePath, io);
     const destination = await target(destinationPath);
-    if (!(await io.lstat(destination)).isDirectory())
+    if (!(await io.lstat(destination, EXACT)).isDirectory())
       throw failure(400, "Choose a destination folder.");
     const sameServer =
       key(await io.realpath(sourceDir)) === key(await io.realpath(serverDir));
@@ -276,7 +285,8 @@ export async function copyServerFiles({
       )
         throw conflict();
       const from = await source(row.relative);
-      if (!unchangedContent(await io.lstat(from), row.stat)) throw conflict();
+      if (!unchangedContent(await io.lstat(from, EXACT), row.stat))
+        throw conflict();
       const to = await target(row.destinationRelative);
       if (from === to) return;
       // Reuse the preflight comparison only while both files are unchanged.
@@ -297,7 +307,10 @@ export async function copyServerFiles({
         incoming !== present ||
         !current ||
         !unchangedContent(current, existing) ||
-        !unchangedContent(await io.lstat(await source(row.relative)), row.stat)
+        !unchangedContent(
+          await io.lstat(await source(row.relative), EXACT),
+          row.stat,
+        )
       )
         throw conflict();
       row.verified = existing;
@@ -309,7 +322,7 @@ export async function copyServerFiles({
           "Copy fewer items at a time; this selection contains more than 100,000 entries.",
         );
       await assertAccess();
-      const stat = await io.lstat(await source(relative));
+      const stat = await io.lstat(await source(relative), EXACT);
       if (renaming && !stat.isFile())
         throw failure(
           409,
@@ -325,7 +338,7 @@ export async function copyServerFiles({
       rows.push(row);
       if (stat.isFile()) {
         totalFiles++;
-        totalBytes += stat.size;
+        totalBytes += Number(stat.size);
       }
       notify(onProgress, {
         filesProcessed: totalFiles,
@@ -364,7 +377,7 @@ export async function copyServerFiles({
           "A file or folder cannot be copied into itself or one of its subfolders.",
         );
       if (renaming) {
-        const item = await io.lstat(await source(relative));
+        const item = await io.lstat(await source(relative), EXACT);
         const folder = renameType === "directory";
         if (folder ? !item.isDirectory() : !item.isFile())
           throw failure(
@@ -431,7 +444,7 @@ export async function copyServerFiles({
       // Publish exclusive hard links before removing anything. Unlike rename,
       // link cannot overwrite a destination that appears after preflight. All
       // data stays on the same inode, so this never deletes an unverified copy.
-      const destinationStat = await io.lstat(destination);
+      const destinationStat = await io.lstat(destination, EXACT);
       if (rows.some((row) => row.stat.dev !== destinationStat.dev))
         throw failure(
           400,
@@ -440,7 +453,7 @@ export async function copyServerFiles({
       const created = [];
       let removing = false;
       const verifySource = async (row) => {
-        const current = await io.lstat(await source(row.relative));
+        const current = await io.lstat(await source(row.relative), EXACT);
         if (
           !identity(current, row.stat) ||
           current.isSymbolicLink() ||
@@ -454,7 +467,10 @@ export async function copyServerFiles({
           );
       };
       const verifyTarget = async (row) => {
-        const current = await io.lstat(await target(row.destinationRelative));
+        const current = await io.lstat(
+          await target(row.destinationRelative),
+          EXACT,
+        );
         if (current.isSymbolicLink() || !identity(current, row.createdStat))
           throw failure(
             409,
@@ -478,7 +494,7 @@ export async function copyServerFiles({
         try {
           await io.rename(from, held);
           claimed = true;
-          if (!verifyClaim(await io.lstat(held)))
+          if (!verifyClaim(await io.lstat(held, EXACT)))
             throw failure(
               409,
               `A ${kind} item changed during the move. Check both folders before retrying.`,
@@ -489,7 +505,7 @@ export async function copyServerFiles({
         } catch (cause) {
           if (claimed) {
             try {
-              const current = await io.lstat(held);
+              const current = await io.lstat(held, EXACT);
               if (!current.isFile() || current.isSymbolicLink()) throw cause;
               // Restore only to a free source path. Never overwrite a second
               // replacement; retain the claimed data for recovery if needed.
@@ -524,6 +540,7 @@ export async function copyServerFiles({
           else await io.link(await source(row.relative), to);
           row.createdStat = await io.lstat(
             await target(row.destinationRelative),
+            EXACT,
           );
           created.push(row);
           if (row.stat.isFile() && !identity(row.createdStat, row.stat))
@@ -550,7 +567,7 @@ export async function copyServerFiles({
             await io.rmdir(from);
             result.copiedDirectories++;
             const to = await target(row.destinationRelative);
-            await io.chmod(to, row.stat.mode & 0o777);
+            await io.chmod(to, Number(row.stat.mode) & 0o777);
             await io.utimes(to, row.stat.atime, row.stat.mtime);
           } else {
             await removeClaimedFile(
@@ -563,7 +580,7 @@ export async function copyServerFiles({
               "source",
             );
             result.copiedFiles++;
-            bytesProcessed += row.stat.size;
+            bytesProcessed += Number(row.stat.size);
           }
           const root = roots.find((relative) => inside(relative, row.relative));
           const movedPath = destinationFor(root);
@@ -576,7 +593,10 @@ export async function copyServerFiles({
         for (const row of [...created].reverse()) {
           try {
             await verifyTarget(row);
-            const currentSource = await io.lstat(await source(row.relative));
+            const currentSource = await io.lstat(
+              await source(row.relative),
+              EXACT,
+            );
             if (
               currentSource.isSymbolicLink() ||
               !identity(currentSource, row.stat)
@@ -595,7 +615,10 @@ export async function copyServerFiles({
                   !stat.isSymbolicLink() &&
                   identity(stat, row.createdStat),
                 async () => {
-                  const remaining = await io.lstat(await source(row.relative));
+                  const remaining = await io.lstat(
+                    await source(row.relative),
+                    EXACT,
+                  );
                   if (
                     !remaining.isFile() ||
                     remaining.isSymbolicLink() ||
@@ -650,7 +673,7 @@ export async function copyServerFiles({
       await assertAccess();
       const from = await source(row.relative),
         to = await target(row.destinationRelative);
-      const current = await io.lstat(from);
+      const current = await io.lstat(from, EXACT);
       if (
         !identity(current, row.stat) ||
         current.isSymbolicLink() ||
@@ -675,7 +698,7 @@ export async function copyServerFiles({
         const input = await io.open(from, "r");
         let output, created;
         try {
-          if (!unchangedFile(await input.stat(), row.stat))
+          if (!unchangedFile(await input.stat(EXACT), row.stat))
             throw failure(
               409,
               "A source file changed before it could be copied.",
@@ -686,14 +709,15 @@ export async function copyServerFiles({
           } catch (cause) {
             await verifyCollision(row, cause);
             result.skippedFiles = (result.skippedFiles ?? 0) + 1;
-            bytesProcessed += row.stat.size;
+            bytesProcessed += Number(row.stat.size);
             report();
             continue;
           }
-          created = await output.stat();
+          created = await output.stat(EXACT);
           const checkDestination = async () => {
             const currentTarget = await io.lstat(
               await target(row.destinationRelative),
+              EXACT,
             );
             if (
               currentTarget.isSymbolicLink() ||
@@ -706,7 +730,7 @@ export async function copyServerFiles({
           };
           await checkDestination();
           const buffer = Buffer.allocUnsafe(1024 * 1024);
-          let remaining = row.stat.size;
+          let remaining = Number(row.stat.size);
           while (remaining) {
             await assertAccess();
             const { bytesRead } = await input.read(
@@ -738,8 +762,11 @@ export async function copyServerFiles({
             report();
           }
           if (
-            !unchangedFile(await input.stat(), row.stat) ||
-            !unchangedFile(await io.lstat(await source(row.relative)), row.stat)
+            !unchangedFile(await input.stat(EXACT), row.stat) ||
+            !unchangedFile(
+              await io.lstat(await source(row.relative), EXACT),
+              row.stat,
+            )
           )
             throw failure(
               409,
@@ -747,7 +774,7 @@ export async function copyServerFiles({
             );
           await assertAccess();
           await checkDestination();
-          await output.chmod(row.stat.mode & 0o777);
+          await output.chmod(Number(row.stat.mode) & 0o777);
           await output.utimes(row.stat.atime, row.stat.mtime);
           await output.sync();
         } catch (cause) {
@@ -789,7 +816,7 @@ export async function copyServerFiles({
       if (!row.createdDirectory) continue;
       await assertAccess();
       const to = await target(row.destinationRelative);
-      await io.chmod(to, row.stat.mode & 0o777);
+      await io.chmod(to, Number(row.stat.mode) & 0o777);
       await io.utimes(to, row.stat.atime, row.stat.mtime);
     }
     return result;
@@ -811,7 +838,7 @@ function arrayField(value, label, limit) {
 }
 
 const unchangedContent = (current, expected) =>
-  unchangedFile(current, expected) && current.ctimeMs === expected.ctimeMs;
+  unchangedFile(current, expected) && current.ctimeNs === expected.ctimeNs;
 
 async function fileDigest(io, target, expected, assertRead) {
   const handle = await io.open(
@@ -821,19 +848,20 @@ async function fileDigest(io, target, expected, assertRead) {
       (constants.O_NONBLOCK ?? 0),
   );
   try {
-    if (!unchangedContent(await handle.stat(), expected)) return null;
+    if (!unchangedContent(await handle.stat(EXACT), expected)) return null;
     const hash = createHash("sha256");
-    const buffer = Buffer.allocUnsafe(Math.min(expected.size, 1024 * 1024));
+    const size = Number(expected.size);
+    const buffer = Buffer.allocUnsafe(Math.min(size, 1024 * 1024));
     let offset = 0;
-    while (offset < expected.size) {
+    while (offset < size) {
       if (assertRead) await assertRead();
-      const length = Math.min(buffer.length, expected.size - offset);
+      const length = Math.min(buffer.length, size - offset);
       const { bytesRead } = await handle.read(buffer, 0, length, offset);
       if (!bytesRead) return null;
       hash.update(buffer.subarray(0, bytesRead));
       offset += bytesRead;
     }
-    return unchangedContent(await handle.stat(), expected)
+    return unchangedContent(await handle.stat(EXACT), expected)
       ? hash.digest("hex")
       : null;
   } finally {
@@ -856,7 +884,7 @@ export async function uploadServerFiles({
   const io = fileSystem;
   directory = normalize(directory, true);
   const resolve = await boundary(serverDir, safePath, io);
-  if (!(await io.lstat(await resolve(directory))).isDirectory())
+  if (!(await io.lstat(await resolve(directory), EXACT)).isDirectory())
     throw failure(400, "Choose a directory to upload into.");
   const suppliedPaths = arrayField(
     fields.paths,
@@ -924,7 +952,7 @@ export async function uploadServerFiles({
     if (!skipIdentical || !existing.isFile() || existing.isSymbolicLink())
       throw conflict();
     const temporary = files[i].path;
-    const source = await io.lstat(temporary);
+    const source = await io.lstat(temporary, EXACT);
     if (
       !source.isFile() ||
       source.isSymbolicLink() ||
@@ -951,7 +979,7 @@ export async function uploadServerFiles({
       !incoming ||
       incoming !== destination ||
       !unchangedContent(current, existing) ||
-      !unchangedContent(await io.lstat(temporary), source)
+      !unchangedContent(await io.lstat(temporary, EXACT), source)
     )
       throw conflict();
     verified.set(i, { source, existing });
@@ -976,7 +1004,7 @@ export async function uploadServerFiles({
     } catch (cause) {
       if (
         cause.code !== "EEXIST" ||
-        !(await io.lstat(await resolve(join(relative)))).isDirectory()
+        !(await io.lstat(await resolve(join(relative)), EXACT)).isDirectory()
       )
         throw cause;
     }
