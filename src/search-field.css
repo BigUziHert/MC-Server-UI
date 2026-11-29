@@ -3,7 +3,11 @@
   align-items: center;
   gap: 9px;
   min-width: 0;
+  /* Lock the height: in a column flex parent, a flex-basis such as
+     .page-search's 330px would otherwise stretch the field vertically. */
   height: 36px;
+  min-height: 36px;
+  max-height: 36px;
   padding: 0 10px;
   border: 1px solid #303140;
   border-radius: 6px;
