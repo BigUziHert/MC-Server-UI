@@ -8,6 +8,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import * as tar from "tar";
 import { createRecycleBin, recycleStorageDirectories } from "./recycle-bin.mjs";
+import { fileIdCollision } from "./fixtures/file-id-collision.mjs";
 import { createPanel, createFleet, safePath } from "./index.mjs";
 
 const json = (method, body = {}) => ({ method, body: JSON.stringify(body) });
@@ -27,11 +28,11 @@ const exdev = () =>
 function metadataOnAnotherDrive(dataDir, overrides = {}) {
   return {
     ...fs,
-    lstat: async (target) => {
-      const stat = await fs.lstat(target);
+    lstat: async (target, ...options) => {
+      const stat = await fs.lstat(target, ...options);
       return path.resolve(target) === path.resolve(dataDir)
         ? Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
-            dev: stat.dev + 1,
+            dev: stat.dev + (typeof stat.dev === "bigint" ? 1n : 1),
           })
         : stat;
     },
@@ -100,7 +101,7 @@ test("cancelled restore inspection closes its file and releases the bin without 
         if (path.basename(args[0]) !== "content" || args[1] !== "r")
           return handle;
         return {
-          stat: () => handle.stat(),
+          stat: (...options) => handle.stat(...options),
           read: async (...readArgs) => {
             reads++;
             const result = await handle.read(...readArgs);
@@ -200,7 +201,7 @@ test("restore preview enforces its deadline and shutdown drains the actual cance
       const handle = await open(...args);
       if (args[0] !== payload || args[1] !== "r") return handle;
       return {
-        stat: () => handle.stat(),
+        stat: (...options) => handle.stat(...options),
         read: async (...readArgs) => {
           reads++;
           entered.resolve();
@@ -439,6 +440,28 @@ test("recycle and restore reject a replaced server root before touching another 
     });
 });
 
+test("the server root check refuses a folder whose ID rounds to the root's Number ID with its creation time", async (t) => {
+  // The same check guards a backup restore before it replaces the tree.
+  const f = await fixture(t);
+  await fs.writeFile(path.join(f.serverDir, "proof"), "original server file");
+  const collision = fileIdCollision();
+  collision.original((await fs.lstat(f.serverDir, { bigint: true })).ino);
+  const bin = await f.boot({
+    fileSystem: { ...fs, lstat: collision.wrap(fs.lstat) },
+  });
+  await bin.assertServerRoot();
+  await fs.rename(f.serverDir, path.join(f.root, "original-server"));
+  await fs.mkdir(f.serverDir);
+  await fs.writeFile(path.join(f.serverDir, "proof"), "replacement folder");
+  collision.replacement((await fs.lstat(f.serverDir, { bigint: true })).ino);
+  await assert.rejects(bin.assertServerRoot(), /server folder changed/i);
+  await assert.rejects(bin.recycle("proof"), /server folder changed/i);
+  assert.equal(
+    await fs.readFile(path.join(f.serverDir, "proof"), "utf8"),
+    "replacement folder",
+  );
+});
+
 test("a substituted private storage junction is rejected without reading or modifying its target", async (t) => {
   const f = await fixture(t);
   const bin = await f.boot();
@@ -572,7 +595,7 @@ test("cross-drive API progress remains readable after disconnect while mutations
       const handle = await open(...args);
       if (args[0] !== source || args[1] !== "r") return handle;
       return {
-        stat: () => handle.stat(),
+        stat: (...options) => handle.stat(...options),
         close: () => handle.close(),
         read: async (...readArgs) => {
           if (++reads === 2) {
@@ -1156,6 +1179,73 @@ for (const change of [
       change === "same-size-and-mtime edit" ? "other" : "first",
     );
     if (change === "file identity replacement")
+      assert.equal(await fs.readFile(parked, "utf8"), "first");
+    const [item] = await bin.list();
+    assert.equal(item.status, "ready");
+    const payload = path.join(bin.directory, item.id, "content");
+    assert.equal(await fs.readFile(path.join(payload, "a"), "utf8"), "first");
+    assert.equal(await fs.readFile(path.join(payload, "b"), "utf8"), "second");
+  });
+}
+
+for (const change of [
+  "replacement whose file ID rounds to the original's Number ID",
+  "same-size rewrite with a restored modification time",
+]) {
+  test(`a ${change} at the final unlink of a cross-volume recycle is retained`, async (t) => {
+    // The last check before each unlink compares exact identity and change
+    // time. Whole-second times survive utimes exactly, so size, modification
+    // time and mode alone cannot tell these files from the verified original.
+    const f = await fixture(t);
+    const source = path.join(f.serverDir, "world");
+    await fs.mkdir(source);
+    const first = path.join(source, "a");
+    const second = path.join(source, "b");
+    const parked = path.join(f.root, "parked-original-a");
+    await fs.writeFile(first, "first");
+    await fs.writeFile(second, "second");
+    await fs.utimes(first, 1700000000, 1700000000);
+    const mode = (await fs.stat(first)).mode & 0o777;
+    const collision = fileIdCollision();
+    collision.original((await fs.lstat(first, { bigint: true })).ino);
+    const lstat = collision.wrap(fs.lstat);
+    let removing = false,
+      checks = 0,
+      changed = false;
+    const bin = await f.boot({
+      fileSystem: crossVolume(source, {
+        lstat: async (target, ...options) => {
+          // Removal checks a, hashes it, then checks it once more and unlinks.
+          if (removing && target === first && ++checks === 3) {
+            changed = true;
+            if (change.startsWith("replacement")) {
+              await fs.rename(first, parked);
+              await fs.writeFile(first, "FIRST");
+              collision.replacement(
+                (await fs.lstat(first, { bigint: true })).ino,
+              );
+            } else await fs.writeFile(first, "FIRST");
+            await fs.chmod(first, mode);
+            await fs.utimes(first, 1700000000, 1700000000);
+          }
+          return lstat(target, ...options);
+        },
+        open: async (...args) => collision.wrapHandle(await fs.open(...args)),
+        unlink: async (target) => {
+          if (target === second) removing = true;
+          return fs.unlink(target);
+        },
+      }),
+    });
+    await assert.rejects(
+      bin.recycle("world"),
+      (cause) =>
+        cause.status === 409 &&
+        /source changed during removal/i.test(cause.message),
+    );
+    assert.equal(changed, true);
+    assert.equal(await fs.readFile(first, "utf8"), "FIRST");
+    if (change.startsWith("replacement"))
       assert.equal(await fs.readFile(parked, "utf8"), "first");
     const [item] = await bin.list();
     assert.equal(item.status, "ready");
@@ -1875,13 +1965,13 @@ for (const failurePoint of ["mkdir", "stat", "parent"]) {
       });
     const io = {
       ...base,
-      lstat: async (target) => {
+      lstat: async (target, ...options) => {
         if (
           (failurePoint === "stat" && target === sibling) ||
           (failurePoint === "parent" && target === path.dirname(sibling))
         )
           throw denied();
-        return base.lstat(target);
+        return base.lstat(target, ...options);
       },
       mkdir: async (target, ...args) => {
         if (failurePoint === "mkdir" && target === sibling) throw denied();
@@ -1945,13 +2035,13 @@ test("legacy listing and purge never probe the original server folder and progre
   const bin = await f.boot({
     fileSystem: {
       ...fs,
-      lstat: async (target) => {
+      lstat: async (target, ...options) => {
         if (
           rejectOriginal &&
           path.resolve(target) === path.resolve(f.serverDir)
         )
           throw new Error("Original drive must not be probed");
-        return fs.lstat(target);
+        return fs.lstat(target, ...options);
       },
     },
   });

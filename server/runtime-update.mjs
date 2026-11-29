@@ -4,9 +4,12 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import { safeInstallPath } from "./launchpad-archives.mjs";
 import { isWaterfallModule } from "./versions.mjs";
+import { EXACT, identityKey } from "./file-identity.mjs";
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
-const identity = (stat) => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+// Exact identities (file-identity.mjs): the rollback below moves only this
+// update's own files to the Recycle Bin, never a same-named replacement.
+const identity = identityKey;
 const hash = async (target) => {
   const digest = createHash("sha512");
   const handle = await fs.open(target, "r");
@@ -20,7 +23,7 @@ const hash = async (target) => {
 };
 const statOrNull = async (target) => {
   try {
-    return await fs.lstat(target);
+    return await fs.lstat(target, EXACT);
   } catch (cause) {
     if (cause.code === "ENOENT") return null;
     throw cause;
@@ -40,7 +43,7 @@ export async function runtimeUpdateFiles(result, ctx) {
   const root = await fs.realpath(ctx.serverDir);
   const data = await fs.realpath(ctx.dataDir);
   const relativeData = path.relative(root, data);
-  const rootStat = await fs.lstat(ctx.serverDir);
+  const rootStat = await fs.lstat(ctx.serverDir, EXACT);
   if (
     root !== path.resolve(ctx.serverDir) ||
     root === path.parse(root).root ||
@@ -57,7 +60,7 @@ export async function runtimeUpdateFiles(result, ctx) {
       "Runtime updates require a regular server folder with recovery storage outside it.",
     );
   const checkRoot = async () => {
-    const stat = await fs.lstat(ctx.serverDir);
+    const stat = await fs.lstat(ctx.serverDir, EXACT);
     if (
       stat.isSymbolicLink() ||
       identity(stat) !== identity(rootStat) ||
@@ -124,7 +127,7 @@ export async function runtimeUpdateFiles(result, ctx) {
       path: relative,
       source,
       sha512,
-      mode: sourceStat.mode,
+      mode: Number(sourceStat.mode),
       before: existing ? identity(existing) : null,
       beforeHash,
     });
@@ -190,7 +193,7 @@ export async function runtimeUpdateFiles(result, ctx) {
           await fs.mkdir(directory);
           createdDirectories.push({
             path: relative,
-            identity: identity(await fs.lstat(directory)),
+            identity: identity(await fs.lstat(directory, EXACT)),
           });
         }
       }
@@ -198,7 +201,7 @@ export async function runtimeUpdateFiles(result, ctx) {
       const output = await fs.open(await ctx.safePath(root, file.path), "wx");
       const created = {
         path: file.path,
-        identity: identity(await output.stat()),
+        identity: identity(await output.stat(EXACT)),
         sha512: file.sha512,
       };
       written.push(created);
@@ -230,7 +233,7 @@ export async function runtimeUpdateFiles(result, ctx) {
       await checkRoot();
       const target = await ctx.safePath(root, file.path);
       if (
-        identity(await fs.lstat(target)) !== file.identity ||
+        identity(await fs.lstat(target, EXACT)) !== file.identity ||
         (await hash(target)) !== file.sha512
       )
         throw fail(409, `${file.path} changed during the runtime update.`);
@@ -250,7 +253,7 @@ export async function runtimeUpdateFiles(result, ctx) {
       try {
         await checkRoot();
         const target = await ctx.safePath(root, file.path);
-        if (identity(await fs.lstat(target)) !== file.identity)
+        if (identity(await fs.lstat(target, EXACT)) !== file.identity)
           throw new Error("External replacement");
         await ctx.recycle(file.path);
       } catch {
@@ -260,7 +263,7 @@ export async function runtimeUpdateFiles(result, ctx) {
       try {
         await checkRoot();
         const target = await ctx.safePath(root, directory.path);
-        if (identity(await fs.lstat(target)) !== directory.identity)
+        if (identity(await fs.lstat(target, EXACT)) !== directory.identity)
           throw new Error("External replacement");
         await fs.rmdir(target);
       } catch {

@@ -1,5 +1,12 @@
 import { terminalJobs } from "./terminal-jobs.mjs";
 import { createLaunchpadRecovery } from "./launchpad-transaction.mjs";
+import {
+  EXACT,
+  dateOf,
+  identityKey,
+  msOf,
+  sameFile,
+} from "./file-identity.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -107,25 +114,16 @@ function projectFiles(items, { platform, projectId }) {
       (item) => item.platform === platform && item.projectId === projectId,
     );
 }
+// Cached hashes are trusted only for this stamp of an exact (bigint) stat.
+// Number stats round Windows file IDs, so a replacement could share a stamp.
 const fileStamp = (stat) =>
-  [
-    stat.dev,
-    stat.ino,
-    stat.size,
-    stat.mtimeMs,
-    stat.ctimeMs,
-    stat.birthtimeMs,
-  ].join(":");
+  [identityKey(stat), stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 // Creation time tracks this local file, including manually added mods. Some
 // filesystems do not expose birthtime; use their modification time as a fallback.
+// Dates match those that earlier versions derived from Number stats.
 const fileAddedAt = (stat) => {
-  const milliseconds =
-    Number.isFinite(stat?.birthtimeMs) && stat.birthtimeMs > 0
-      ? stat.birthtimeMs
-      : stat?.mtimeMs;
-  return Number.isFinite(milliseconds)
-    ? new Date(milliseconds).toISOString()
-    : undefined;
+  const ns = stat?.birthtimeNs > 0n ? stat.birthtimeNs : stat?.mtimeNs;
+  return typeof ns === "bigint" ? new Date(msOf(ns)).toISOString() : undefined;
 };
 const receiptDate = (value) => {
   const time = typeof value === "string" ? Date.parse(value) : NaN;
@@ -207,7 +205,7 @@ function requestLimiter(limit) {
 }
 async function statOrNull(target) {
   try {
-    return await fs.lstat(target);
+    return await fs.lstat(target, EXACT);
   } catch (cause) {
     if (missing(cause)) return null;
     throw cause;
@@ -230,7 +228,7 @@ async function fileHashes(
   maximum = maxPackageFileSize,
 ) {
   signal?.throwIfAborted();
-  const before = await fs.lstat(target);
+  const before = await fs.lstat(target, EXACT);
   if (!before.isFile() || before.isSymbolicLink() || before.size > maximum)
     throw error(
       400,
@@ -238,7 +236,7 @@ async function fileHashes(
     );
   const handle = await fs.open(target, "r");
   try {
-    const opened = await handle.stat();
+    const opened = await handle.stat(EXACT);
     if (fileStamp(opened) !== fileStamp(before))
       throw error(
         409,
@@ -248,7 +246,7 @@ async function fileHashes(
       handle.createReadStream({
         autoClose: false,
         start: 0,
-        end: Math.max(0, before.size - 1),
+        end: Math.max(0, Number(before.size) - 1),
         signal,
       });
     const hashes = new Map();
@@ -275,7 +273,7 @@ async function fileHashes(
       }
       result.fingerprint = murmur.digest();
     }
-    if (fileStamp(await handle.stat()) !== fileStamp(before))
+    if (fileStamp(await handle.stat(EXACT)) !== fileStamp(before))
       throw error(
         409,
         "A file changed while it was being checked. Refresh and try again.",
@@ -637,7 +635,7 @@ export async function createLaunchpad(ctx) {
         cached?.stamp === stamp
           ? cached.sha512
           : await fileHash(source, "sha512", lifetime.signal);
-      if (fileStamp(await fs.lstat(source)) !== stamp)
+      if (fileStamp(await fs.lstat(source, EXACT)) !== stamp)
         throw error(
           409,
           "The mod changed while its active state was being checked. Refresh and try again.",
@@ -1006,7 +1004,7 @@ export async function createLaunchpad(ctx) {
         try {
           relativePath = `${relative}/${safeInstallPath(file.name)}`;
           target = await safePath(serverDir, relativePath);
-          stat = await fs.lstat(target);
+          stat = await fs.lstat(target, EXACT);
           if (!stat.isFile() || stat.isSymbolicLink()) return;
           confirmedFiles.add(relativePath);
           const stamp = fileStamp(stat);
@@ -1019,7 +1017,7 @@ export async function createLaunchpad(ctx) {
           } else if (isolated) {
             sha512 = await fileHash(target, "sha512", signal);
             signal.throwIfAborted();
-            if (fileStamp(await fs.lstat(target)) !== stamp)
+            if (fileStamp(await fs.lstat(target, EXACT)) !== stamp)
               throw error(
                 409,
                 `${file.name} changed while it was being checked. Refresh and try again.`,
@@ -1033,7 +1031,7 @@ export async function createLaunchpad(ctx) {
                 () => fileHash(target, "sha512", lifetime.signal),
                 lifetime.signal,
               ).then(async (hash) => {
-                if (fileStamp(await fs.lstat(target)) !== stamp)
+                if (fileStamp(await fs.lstat(target, EXACT)) !== stamp)
                   throw error(
                     409,
                     `${file.name} changed while it was being checked. Refresh and try again.`,
@@ -1058,12 +1056,12 @@ export async function createLaunchpad(ctx) {
           rows[index] = {
             path: relativePath,
             name: file.name,
-            size: stat?.size ?? 0,
+            size: stat ? Number(stat.size) : 0,
             platform: null,
             ...(canActivateContent({ type, target: contentScope })
               ? { active: !/\.disabled$/i.test(file.name) }
               : {}),
-            modifiedAt: stat?.mtime.toISOString(),
+            modifiedAt: stat ? dateOf(stat.mtimeNs).toISOString() : undefined,
             addedAt: unverifiedAddedAt(
               receiptsByPath.get(relativePath) ?? [],
               fileAddedAt(stat),
@@ -1094,7 +1092,7 @@ export async function createLaunchpad(ctx) {
         rows[index] = {
           path: relativePath,
           name: file.name,
-          size: stat.size,
+          size: Number(stat.size),
           sha512,
           platform: null,
           ...Object.fromEntries(
@@ -1107,7 +1105,7 @@ export async function createLaunchpad(ctx) {
           ...(canActivateContent({ type, target: contentScope })
             ? { active: !/\.disabled$/i.test(file.name) }
             : {}),
-          modifiedAt: stat.mtime.toISOString(),
+          modifiedAt: dateOf(stat.mtimeNs).toISOString(),
           // Cold quick scans never read bytes. Defer a historical date until
           // the full scan verifies that its receipt still belongs to this file.
           addedAt: sha512
@@ -1972,7 +1970,7 @@ export async function createLaunchpad(ctx) {
 
   async function curseFileIdentity(item, signal) {
     const target = await safePath(serverDir, item.path);
-    const stamp = fileStamp(await fs.lstat(target));
+    const stamp = fileStamp(await fs.lstat(target, EXACT));
     const cached = fileCache.get(item.path);
     if (
       cached?.stamp === stamp &&
@@ -1989,7 +1987,7 @@ export async function createLaunchpad(ctx) {
     );
     if (
       digest.sha512 !== item.sha512 ||
-      fileStamp(await fs.lstat(target)) !== stamp
+      fileStamp(await fs.lstat(target, EXACT)) !== stamp
     )
       throw error(409, "The file changed while checking its identity.");
     remember(fileCache, item.path, { stamp, ...digest });
@@ -2230,7 +2228,7 @@ export async function createLaunchpad(ctx) {
           async (item) => {
             try {
               const target = await safePath(serverDir, item.path);
-              const before = await fs.lstat(target);
+              const before = await fs.lstat(target, EXACT);
               if (
                 !before.isFile() ||
                 before.isSymbolicLink() ||
@@ -2240,7 +2238,7 @@ export async function createLaunchpad(ctx) {
               const handle = await fs.open(target, "r");
               let source;
               try {
-                if (fileStamp(await handle.stat()) !== fileStamp(before))
+                if (fileStamp(await handle.stat(EXACT)) !== fileStamp(before))
                   return;
                 const chunks = [];
                 let size = 0;
@@ -2254,7 +2252,7 @@ export async function createLaunchpad(ctx) {
                 }
                 source = Buffer.concat(chunks);
                 if (
-                  fileStamp(await handle.stat()) !== fileStamp(before) ||
+                  fileStamp(await handle.stat(EXACT)) !== fileStamp(before) ||
                   createHash("sha512").update(source).digest("hex") !==
                     item.sha512
                 )
@@ -2278,7 +2276,7 @@ export async function createLaunchpad(ctx) {
               input.signal.throwIfAborted();
               if (
                 identity &&
-                fileStamp(await fs.lstat(target)) === fileStamp(before)
+                fileStamp(await fs.lstat(target, EXACT)) === fileStamp(before)
               )
                 Object.assign(item, identity);
             } catch (cause) {
@@ -2377,8 +2375,8 @@ export async function createLaunchpad(ctx) {
       );
       let source;
       try {
-        const before = await handle.stat();
-        if (!before.isFile() || before.size !== sizeLimit) throw fail();
+        const before = await handle.stat(EXACT);
+        if (!before.isFile() || Number(before.size) !== sizeLimit) throw fail();
         const chunks = [];
         let size = 0;
         for await (const chunk of handle.createReadStream({
@@ -2394,7 +2392,7 @@ export async function createLaunchpad(ctx) {
           : ["sha512", existing.sha512];
         const sha512 = createHash("sha512").update(source).digest("hex");
         if (
-          fileStamp(before) !== fileStamp(await handle.stat()) ||
+          fileStamp(before) !== fileStamp(await handle.stat(EXACT)) ||
           source.length !== sizeLimit ||
           sha512 !== existing.sha512 ||
           (algorithm === "sha512"
@@ -4043,12 +4041,8 @@ export async function createLaunchpad(ctx) {
           );
           const target = await safePath(serverDir, file.path);
           const output = await fs.open(target, "wx");
-          const identity = await output.stat();
-          promoted.push({
-            path: file.path,
-            ino: identity.ino,
-            dev: identity.dev,
-          });
+          const identity = await output.stat(EXACT);
+          promoted.push({ path: file.path, identity });
           try {
             const source = await fs.open(file.stagedPath, "r");
             try {
@@ -4132,10 +4126,10 @@ export async function createLaunchpad(ctx) {
           try {
             const current = await fs.lstat(
               await safePath(serverDir, written.path),
+              EXACT,
             );
             if (
-              current.ino !== written.ino ||
-              current.dev !== written.dev ||
+              !sameFile(current, written.identity) ||
               !current.isFile() ||
               current.isSymbolicLink()
             )

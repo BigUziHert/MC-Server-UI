@@ -2,6 +2,11 @@ import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import {
+  EXACT,
+  dateOf as timeOf,
+  sameFile as identity,
+} from "./file-identity.mjs";
 
 export const MAX_UPLOAD_FILES_PER_BATCH = 100;
 const UPLOAD_IO_CONCURRENCY = 8;
@@ -53,18 +58,11 @@ const failure = (status, message) =>
 // Windows file IDs can exceed Number's exact range, and a file created under a
 // recently removed name keeps that name's creation time (NTFS tunneling). A
 // same-named replacement could then look identical to the file it replaced, and
-// a rollback would delete it as its own. Every identity here uses exact stats;
-// stats without exact IDs never match.
-const EXACT = { bigint: true };
-const identity = (a, b) =>
-  typeof a.ino === "bigint" &&
-  a.ino === b.ino &&
-  a.dev === b.dev &&
-  a.birthtimeNs === b.birthtimeNs;
-// Copies get the source's times rounded to the nearest millisecond, as with
-// Number stats. A bigint stat's Date drops the fraction instead, and repeated
+// a rollback would delete it as its own. Every identity here uses exact stats
+// (file-identity.mjs); stats without exact, unique IDs never match.
+// Copies get the source's times as Number stats give them, to the nearest
+// millisecond. A bigint stat's Date drops the fraction instead, and repeated
 // copies could then lose a millisecond each time.
-const timeOf = (ns) => new Date(Math.round(Number(ns) / 1e6));
 const unchangedFile = (a, b) =>
   identity(a, b) &&
   a.isFile() &&

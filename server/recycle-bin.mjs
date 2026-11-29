@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { EXACT, identityRecord, msOf, sameFile } from "./file-identity.mjs";
 
 const error = (status, message) =>
   Object.assign(new Error(message), { status });
@@ -109,15 +110,15 @@ export async function createRecycleBin({
   const io = fileSystem;
   const directory = await safePath(dataDir, "recycle-bin");
   const originalRoot = await io.realpath(serverDir);
-  let originalRootStat = await io.lstat(serverDir);
+  // Every identity here is exact (file-identity.mjs). This root check also
+  // guards backup restores, and the checks below guard deletions.
+  let originalRootStat = await io.lstat(serverDir, EXACT);
   const assertServerRoot = async (expected = originalRootStat) => {
-    const current = await io.lstat(serverDir);
+    const current = await io.lstat(serverDir, EXACT);
     if (
       !current.isDirectory() ||
       current.isSymbolicLink() ||
-      current.ino !== expected.ino ||
-      current.dev !== expected.dev ||
-      current.birthtimeMs !== expected.birthtimeMs ||
+      !sameFile(current, expected) ||
       (await io.realpath(serverDir)) !== originalRoot
     )
       throw error(
@@ -135,7 +136,9 @@ export async function createRecycleBin({
   const backupRoot =
     backupDir && !resolveBackupDirectory ? await io.realpath(backupDir) : null;
   const backupRootStat =
-    backupDir && !resolveBackupDirectory ? await io.lstat(backupDir) : null;
+    backupDir && !resolveBackupDirectory
+      ? await io.lstat(backupDir, EXACT)
+      : null;
   const backupPath = async (relative) => {
     if (
       (!backupDir && !resolveBackupDirectory) ||
@@ -148,13 +151,11 @@ export async function createRecycleBin({
     const assertRoot = async () => {
       if (resolveBackupDirectory) return resolveBackupDirectory();
       const checked = await safePath(dataDir, "backups");
-      const stat = await io.lstat(checked);
+      const stat = await io.lstat(checked, EXACT);
       if (
         !stat.isDirectory() ||
         stat.isSymbolicLink() ||
-        stat.ino !== backupRootStat.ino ||
-        stat.dev !== backupRootStat.dev ||
-        stat.birthtimeMs !== backupRootStat.birthtimeMs ||
+        !sameFile(stat, backupRootStat) ||
         (await io.realpath(checked)) !== backupRoot
       )
         throw error(
@@ -184,8 +185,6 @@ export async function createRecycleBin({
   const directories = await recycleStorageDirectories(dataDir, serverDir, {
     fileSystem: io,
   });
-  const sameIdentity = (a, b) =>
-    a.ino === b.ino && a.dev === b.dev && a.birthtimeMs === b.birthtimeMs;
   const stores = [];
   const optionalUnavailable = (cause) =>
     [
@@ -203,11 +202,11 @@ export async function createRecycleBin({
     stores.push({
       directory: location,
       parent,
-      parentStat: await io.lstat(parent).catch((cause) => {
+      parentStat: await io.lstat(parent, EXACT).catch((cause) => {
         if (optional && optionalUnavailable(cause)) return null;
         throw cause;
       }),
-      rootStat: await io.lstat(location).catch((cause) => {
+      rootStat: await io.lstat(location, EXACT).catch((cause) => {
         if (cause.code === "ENOENT" || (optional && optionalUnavailable(cause)))
           return null;
         throw cause;
@@ -219,15 +218,15 @@ export async function createRecycleBin({
   const preferSibling = Boolean(
     preferSiblingStorage &&
     sibling &&
-    originalRootStat.dev !== (await io.lstat(dataDir)).dev &&
+    originalRootStat.dev !== (await io.lstat(dataDir, EXACT)).dev &&
     sibling.parentStat?.dev === originalRootStat.dev,
   );
   const storage = async (store = legacy, { create = false } = {}) => {
-    const parentStat = await io.lstat(store.parent);
+    const parentStat = await io.lstat(store.parent, EXACT);
     if (
       !parentStat.isDirectory() ||
       parentStat.isSymbolicLink() ||
-      (store.parentStat && !sameIdentity(parentStat, store.parentStat)) ||
+      (store.parentStat && !sameFile(parentStat, store.parentStat)) ||
       (await io.realpath(store.parent)) !== store.parent
     )
       throw error(
@@ -239,13 +238,13 @@ export async function createRecycleBin({
       store.parent,
       path.basename(store.directory),
     );
-    let current = await io.lstat(checked).catch((cause) => {
+    let current = await io.lstat(checked, EXACT).catch((cause) => {
       if (cause.code === "ENOENT") return null;
       throw cause;
     });
     if (!current && create && !store.rootStat) {
       await io.mkdir(checked, { mode: 0o700 });
-      current = await io.lstat(checked);
+      current = await io.lstat(checked, EXACT);
     }
     if (!current) {
       if (store.rootStat)
@@ -258,7 +257,7 @@ export async function createRecycleBin({
     if (
       !current.isDirectory() ||
       current.isSymbolicLink() ||
-      (store.rootStat && !sameIdentity(current, store.rootStat)) ||
+      (store.rootStat && !sameFile(current, store.rootStat)) ||
       (await io.realpath(checked)) !== store.directory
     )
       throw error(
@@ -423,22 +422,24 @@ export async function createRecycleBin({
             "Recycle Bin operations do not follow symbolic links.",
           );
         const target = await safePath(root, relative);
-        const stat = await io.lstat(target);
+        const stat = await io.lstat(target, EXACT);
         if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile()))
           throw error(
             400,
             "Recycle Bin operations do not follow symbolic links or special files.",
           );
         const type = stat.isDirectory() ? "directory" : "file";
+        // Rows stay JSON-comparable: exact values are decimal strings, and the
+        // identity fields work with sameFile().
         return {
           row: {
             path: relative,
             type,
-            size: type === "file" ? stat.size : 0,
-            mtimeMs: stat.mtimeMs,
-            mode: stat.mode & 0o777,
-            ino: stat.ino,
-            dev: stat.dev,
+            size: type === "file" ? Number(stat.size) : 0,
+            mtimeNs: String(stat.mtimeNs),
+            ctimeNs: String(stat.ctimeNs),
+            mode: Number(stat.mode) & 0o777,
+            ...identityRecord(stat),
           },
           names: type === "directory" ? (await io.readdir(target)).sort() : [],
         };
@@ -462,17 +463,13 @@ export async function createRecycleBin({
   };
   const hashFile = async (target, algorithm = "sha256", signal, onBytes) => {
     signal?.throwIfAborted();
-    const before = await io.lstat(target);
+    const before = await io.lstat(target, EXACT);
     if (!before.isFile() || before.isSymbolicLink())
       throw error(400, "Only regular files can be recovered.");
     const handle = await io.open(target, "r");
     try {
-      const opened = await handle.stat();
-      if (
-        opened.ino !== before.ino ||
-        opened.dev !== before.dev ||
-        !opened.isFile()
-      )
+      const opened = await handle.stat(EXACT);
+      if (!sameFile(opened, before) || !opened.isFile())
         throw error(
           409,
           "The file changed during recovery. Try again when it is no longer being edited.",
@@ -572,8 +569,9 @@ export async function createRecycleBin({
     // Apply directory metadata last, after their children have been created.
     for (const row of [...initial].reverse()) {
       const target = await resolveDestination(row.path);
+      const modified = new Date(msOf(BigInt(row.mtimeNs)));
       await io.chmod(target, row.mode);
-      await io.utimes(target, new Date(row.mtimeMs), new Date(row.mtimeMs));
+      await io.utimes(target, modified, modified);
     }
     return { rows: initial, hashes };
   };
@@ -658,26 +656,30 @@ export async function createRecycleBin({
     };
     const sameIdentity = (stat, row) =>
       !stat.isSymbolicLink() &&
-      stat.ino === row.ino &&
-      stat.dev === row.dev &&
+      sameFile(stat, row) &&
       (row.type === "file" ? stat.isFile() : stat.isDirectory());
-    const sameFile = (stat, row) =>
+    // Removing one of a file's hard links changes the change time of its other
+    // links. Only those keep their change-time check relaxed.
+    const unlinked = new Set();
+    const unchanged = (stat, row) =>
       sameIdentity(stat, row) &&
-      stat.size === row.size &&
-      stat.mtimeMs === row.mtimeMs &&
-      (stat.mode & 0o777) === row.mode;
+      Number(stat.size) === row.size &&
+      String(stat.mtimeNs) === row.mtimeNs &&
+      (Number(stat.mode) & 0o777) === row.mode &&
+      (String(stat.ctimeNs) === row.ctimeNs ||
+        unlinked.has(`${row.dev}:${row.ino}`));
     // walk() records parents before children. Reverse that order so rmdir only
     // sees directories after known descendants have been removed. Never recurse
     // here: a live server may have created new, unarchived files since verification.
     for (const row of [...snapshot.rows].reverse()) {
       const relative = [originalPath, row.path].filter(Boolean).join("/");
       const target = await resolvePath(relative);
-      const stat = await io.lstat(target);
+      const stat = await io.lstat(target, EXACT);
       if (!sameIdentity(stat, row)) throw changed(relative);
       if (row.type === "file") {
         let checkedBytes = 0;
         if (
-          !sameFile(stat, row) ||
+          !unchanged(stat, row) ||
           (await hashFile(target, "sha256", undefined, (bytes) => {
             checkedBytes += bytes;
             report(Math.min(row.size, checkedBytes));
@@ -685,18 +687,20 @@ export async function createRecycleBin({
         )
           throw changed(relative);
         const checked = await resolvePath(relative);
-        if (!sameFile(await io.lstat(checked), row)) throw changed(relative);
+        if (!unchanged(await io.lstat(checked, EXACT), row))
+          throw changed(relative);
         try {
           await io.unlink(checked);
         } catch (cause) {
           throw removalFailure(cause, relative);
         }
+        unlinked.add(`${row.dev}:${row.ino}`);
         filesProcessed++;
         bytesProcessed += row.size;
         report();
       } else {
         const checked = await resolvePath(relative);
-        if (!sameIdentity(await io.lstat(checked), row))
+        if (!sameIdentity(await io.lstat(checked, EXACT), row))
           throw changed(relative);
         try {
           await io.rmdir(checked);
@@ -1109,15 +1113,15 @@ export async function createRecycleBin({
         if (!byPath.has(".deleting")) {
           const markerStat = await io.lstat(
             await safePath(await entryDirectory(id), ".deleting"),
+            EXACT,
           );
           if (!markerStat.isFile() || markerStat.isSymbolicLink())
             throw error(409, "The Recycle Bin deletion marker changed.");
           byPath.set(".deleting", {
             path: ".deleting",
             type: "file",
-            size: markerStat.size,
-            ino: markerStat.ino,
-            dev: markerStat.dev,
+            size: Number(markerStat.size),
+            ...identityRecord(markerStat),
           });
         }
         // Keep the journal and deletion marker until payload deletion succeeds.
@@ -1140,11 +1144,10 @@ export async function createRecycleBin({
         try {
           const remove = async (row) => {
             const target = await safePath(await entryDirectory(id), row.path);
-            const stat = await io.lstat(target);
+            const stat = await io.lstat(target, EXACT);
             if (
               stat.isSymbolicLink() ||
-              stat.ino !== row.ino ||
-              stat.dev !== row.dev ||
+              !sameFile(stat, row) ||
               (row.type === "directory" ? !stat.isDirectory() : !stat.isFile())
             )
               throw error(

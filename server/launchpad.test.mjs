@@ -21,6 +21,7 @@ import { downloadVerified } from "./launchpad-network.mjs";
 import { createCoreProviders } from "./launchpad-providers.mjs";
 import { createExtraProviders } from "./launchpad-extra.mjs";
 import { inferPackRuntime } from "./launchpad-pack-runtime.mjs";
+import { fileIdCollision } from "./fixtures/file-id-collision.mjs";
 
 const bytes = (value) => Buffer.from(value);
 const safePath = (root, relative = "") =>
@@ -9066,7 +9067,9 @@ test("installed files fall back to modified date when birthtime is unavailable",
   const lstat = fs.lstat;
   fs.lstat = async (value, ...args) => {
     const stat = await lstat(value, ...args);
-    if (value === target) stat.birthtimeMs = 0;
+    if (value === target && typeof stat.ino === "bigint")
+      Object.assign(stat, { birthtimeNs: 0n, birthtimeMs: 0n });
+    else if (value === target) stat.birthtimeMs = 0;
     return stat;
   };
   try {
@@ -9279,4 +9282,50 @@ test("failed activation receipt persistence restores the original filename and r
     fs.stat(path.join(f.serverDir, "mods/old.jar.disabled")),
     { code: "ENOENT" },
   );
+});
+
+test("activation rollback keeps a replacement whose file ID rounds to the mod's Number ID with its creation time", async (t) => {
+  // The rollback deletes the new link only while it is still the mod's file.
+  // Windows Number IDs and creation times can make a replacement look the same.
+  for (const removed of [false, true]) {
+    const f = await fixture(t);
+    const source = path.join(f.serverDir, "mods/old.jar");
+    const target = `${source}.disabled`;
+    const collision = fileIdCollision();
+    collision.original((await fs.lstat(source, { bigint: true })).ino);
+    const { lstat, unlink, rename } = fs;
+    const replace = async () => {
+      await unlink(target);
+      await fs.writeFile(target, "replacement");
+      collision.replacement((await lstat(target, { bigint: true })).ino);
+    };
+    fs.lstat = collision.wrap(lstat);
+    // Fail either before or after the original name is removed. Another
+    // program replaces the new link first.
+    fs.unlink = async (value) => {
+      if (value === source && !removed) {
+        await replace();
+        throw Object.assign(new Error("fixture busy"), { code: "EBUSY" });
+      }
+      return unlink(value);
+    };
+    fs.rename = async (from, to) => {
+      if (removed && to === path.join(f.dataDir, "launchpad/installed.json")) {
+        await replace();
+        throw new Error("fixture receipt write failure");
+      }
+      return rename(from, to);
+    };
+    try {
+      await assert.rejects(
+        f.service.setActive({ path: "mods/old.jar", active: false }),
+        { status: 409, message: /files have been retained/ },
+      );
+    } finally {
+      Object.assign(fs, { lstat, unlink, rename });
+    }
+    assert.equal(await fs.readFile(target, "utf8"), "replacement");
+    if (removed) await assert.rejects(fs.stat(source), { code: "ENOENT" });
+    else assert.deepEqual(await fs.readFile(source), f.old);
+  }
 });

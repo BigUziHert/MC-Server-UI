@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
+import { EXACT, msOf, unchangedFile } from "../server/file-identity.mjs";
 
 export const CLIPBOARD_CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
@@ -28,14 +29,10 @@ export async function clipboardFilePaths(clipboard) {
   return [...paths];
 }
 
+// Exact stats (server/file-identity.mjs): Windows Number IDs can round to the
+// same value for a replacement file.
 function sameFile(left, right) {
-  return (
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.size === right.size &&
-    left.mtimeMs === right.mtimeMs &&
-    right.isFile()
-  );
+  return unchangedFile(right, left) && right.isFile();
 }
 
 // Capabilities contain only clipboard-selected files. Neither an absolute path
@@ -89,7 +86,7 @@ export function createFileClipboard({
           throw new Error(
             "The clipboard contains too many items. Use Upload folder for this selection.",
           );
-        const stat = await fs.lstat(absolute);
+        const stat = await fs.lstat(absolute, EXACT);
         if (stat.isSymbolicLink())
           throw new Error(
             `${relative} is a link. Copy its original file or folder instead.`,
@@ -106,7 +103,7 @@ export function createFileClipboard({
             throw new Error(
               `${relative} exceeds the 256 MiB limit for one file.`,
             );
-          bytes += stat.size;
+          bytes += Number(stat.size);
           if (bytes > MAX_SELECTION_BYTES)
             throw new Error(
               "This clipboard selection exceeds 512 MiB. Use Upload files or Upload folder for larger selections.",
@@ -119,8 +116,8 @@ export function createFileClipboard({
             stat,
             path: relative,
             name: path.basename(absolute),
-            size: stat.size,
-            lastModified: stat.mtimeMs,
+            size: Number(stat.size),
+            lastModified: msOf(stat.mtimeNs),
           });
         } else throw new Error(`${relative} is not a regular file or folder.`);
       }
@@ -156,7 +153,7 @@ export function createFileClipboard({
         );
       const handle = await fs.open(file.absolute, "r");
       try {
-        if (!sameFile(file.stat, await handle.stat()))
+        if (!sameFile(file.stat, await handle.stat(EXACT)))
           throw new Error(
             `${file.path} changed after it was copied. Copy it again.`,
           );
@@ -171,7 +168,7 @@ export function createFileClipboard({
         );
         if (
           bytesRead !== buffer.length ||
-          !sameFile(file.stat, await handle.stat())
+          !sameFile(file.stat, await handle.stat(EXACT))
         )
           throw new Error(
             `${file.path} changed while it was being read. Copy it again.`,

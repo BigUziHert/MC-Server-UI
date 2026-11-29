@@ -185,6 +185,48 @@ test("missing custom drive remains unavailable across restart and never silently
   assert.deepEqual(await fs.readdir(defaultDirectory), []);
 });
 
+test("a location record from an earlier version keeps working and is upgraded to an exact identity", async (t) => {
+  const { manager, dataDir, defaultDirectory } = await fixture(t);
+  await fs.mkdir(defaultDirectory);
+  const number = await fs.lstat(defaultDirectory);
+  const recordPath = path.join(dataDir, "backup-location.json");
+  const legacy = {
+    version: 1,
+    directory: defaultDirectory,
+    identity: {
+      dev: number.dev,
+      ino: number.ino,
+      birthtimeMs: number.birthtimeMs,
+    },
+    job: null,
+  };
+  await fs.writeFile(recordPath, JSON.stringify(legacy));
+  assert.equal(await (await manager()).assertAvailable(), defaultDirectory);
+  const exact = await fs.lstat(defaultDirectory, { bigint: true });
+  assert.deepEqual(JSON.parse(await fs.readFile(recordPath, "utf8")).identity, {
+    dev: String(exact.dev),
+    ino: String(exact.ino),
+    birthtimeNs: String(exact.birthtimeNs),
+  });
+  // Another folder at that path matches neither record.
+  await fs.rename(defaultDirectory, `${defaultDirectory}-moved`);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await fs.mkdir(defaultDirectory);
+  await assert.rejects((await manager()).assertAvailable(), {
+    status: 409,
+    message: /backup folder changed/,
+  });
+  await fs.writeFile(recordPath, JSON.stringify(legacy));
+  await assert.rejects((await manager()).assertAvailable(), {
+    status: 409,
+    message: /backup folder changed/,
+  });
+  assert.deepEqual(
+    JSON.parse(await fs.readFile(recordPath, "utf8")).identity,
+    legacy.identity,
+  );
+});
+
 test("destination validation rejects roots, nonempty paths, protected trees, links and stale reviews", async (t) => {
   const { manager, root, dataDir, destination, defaultDirectory } =
     await fixture(t);

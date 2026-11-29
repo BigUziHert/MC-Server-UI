@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { EXACT } from "./file-identity.mjs";
 import { randomUUID } from "node:crypto";
 import { inspectInstalledMod } from "./launchpad-mod-metadata.mjs";
 import { installedModVersionSatisfies } from "./launchpad-dependency-ranges.mjs";
@@ -72,7 +73,7 @@ export function createModRemoval(ctx) {
       ctx.signal.throwIfAborted();
       const relative = `${folder}/${entry.name}`;
       const target = await ctx.safePath(ctx.serverDir, relative);
-      const before = await fs.lstat(target);
+      const before = await fs.lstat(target, EXACT);
       if (!before.isFile() || before.isSymbolicLink())
         throw error(
           409,
@@ -86,7 +87,7 @@ export function createModRemoval(ctx) {
       const row = {
         path: relative,
         title: entry.name,
-        size: before.size,
+        size: Number(before.size),
         sha512,
         stamp,
       };
@@ -110,7 +111,9 @@ export function createModRemoval(ctx) {
           row.issue = `${entry.name}: ${cause.message}`;
         }
       }
-      if (ctx.fileStamp(before) !== ctx.fileStamp(await fs.lstat(target)))
+      if (
+        ctx.fileStamp(before) !== ctx.fileStamp(await fs.lstat(target, EXACT))
+      )
         throw error(
           409,
           "Installed content changed while its dependencies were being checked. Review removal again.",

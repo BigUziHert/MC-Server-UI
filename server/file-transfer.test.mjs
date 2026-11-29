@@ -4,6 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import {
   copyServerFiles,
   uploadServerFiles,
@@ -26,6 +29,7 @@ const deferred = () => {
   };
 };
 const missing = (target) => assert.rejects(fs.stat(target), { code: "ENOENT" });
+const execFileAsync = promisify(execFile);
 async function fixture(t) {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "mc-transfer-test-")),
@@ -1030,6 +1034,24 @@ test("source changes or revoked access remove only the incomplete new file and p
     assert.ok((await fs.stat(source)).size >= 2_100_000);
   }
 });
+
+test(
+  "cut and paste works where birth times mirror ctime, as on Linux without statx",
+  { skip: ["win32", "darwin"].includes(process.platform) },
+  async (t) => {
+    // libuv then reports ctime as the birth time, so the hard link that a move
+    // publishes changes it. Identity falls back to the exact device and file ID.
+    const f = await fixture(t);
+    const { stdout } = await execFileAsync(process.execPath, [
+      fileURLToPath(
+        new URL("./fixtures/mirrored-birthtimes.mjs", import.meta.url),
+      ),
+      f.sourceDir,
+    ]);
+    assert.deepEqual(JSON.parse(stdout), { detected: true, moved: "world" });
+    await missing(path.join(f.sourceDir, "level.dat"));
+  },
+);
 
 test("nested upload preserves paths and empty directories while refusing overwrite and malformed batches", async (t) => {
   const f = await fixture(t);

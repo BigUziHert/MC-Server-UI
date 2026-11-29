@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { parseProperties } from "./import.mjs";
+import { EXACT, identityKey } from "./file-identity.mjs";
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const inside = (root, target) => {
@@ -14,7 +15,9 @@ const inside = (root, target) => {
       !relative.startsWith(`..${path.sep}`))
   );
 };
-const stamp = (stat) => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+// Exact identities (file-identity.mjs): the rollback moves only files this
+// installation created to the Recycle Bin, never a same-named replacement.
+const stamp = identityKey;
 const hash = async (file) => {
   const digest = createHash("sha512");
   const handle = await fs.open(file, "r");
@@ -100,13 +103,13 @@ export async function cleanInstall(result, ctx) {
       400,
       "Clean installation requires a dedicated server folder with recovery storage outside it.",
     );
-  const rootStat = await fs.lstat(root);
+  const rootStat = await fs.lstat(root, EXACT);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink())
     throw fail(400, "Choose a regular server folder for clean installation.");
   const checkRoot = async () => {
     if (
       (await fs.realpath(ctx.serverDir)) !== root ||
-      stamp(await fs.lstat(ctx.serverDir)) !== stamp(rootStat)
+      stamp(await fs.lstat(ctx.serverDir, EXACT)) !== stamp(rootStat)
     )
       throw fail(
         409,
@@ -168,14 +171,14 @@ export async function cleanInstall(result, ctx) {
   for (const name of originalNames)
     originalStats.set(
       name,
-      stamp(await fs.lstat(await ctx.safePath(root, name))),
+      stamp(await fs.lstat(await ctx.safePath(root, name), EXACT)),
     );
   ctx.signal?.throwIfAborted();
   try {
     for (const name of originalNames) {
       await checkRoot();
       if (
-        stamp(await fs.lstat(await ctx.safePath(root, name))) !==
+        stamp(await fs.lstat(await ctx.safePath(root, name), EXACT)) !==
         originalStats.get(name)
       )
         throw fail(
@@ -210,7 +213,7 @@ export async function cleanInstall(result, ctx) {
       await fs.mkdir(target);
       directories.push({
         path: relative,
-        identity: stamp(await fs.lstat(target)),
+        identity: stamp(await fs.lstat(target, EXACT)),
       });
     }
     for (const file of sources) {
@@ -220,7 +223,7 @@ export async function cleanInstall(result, ctx) {
       await checkRoot();
       const target = await ctx.safePath(root, file.path);
       const output = await fs.open(target, "wx");
-      file.identity = stamp(await output.stat());
+      file.identity = stamp(await output.stat(EXACT));
       written.push({ path: file.path, identity: file.identity });
       try {
         const input = await fs.open(file.source, "r");
@@ -269,7 +272,7 @@ export async function cleanInstall(result, ctx) {
       await checkRoot();
       const target = await ctx.safePath(root, file.path);
       if (
-        stamp(await fs.lstat(target)) !== file.identity ||
+        stamp(await fs.lstat(target, EXACT)) !== file.identity ||
         (await hash(target)) !== file.sha512
       )
         throw fail(
@@ -289,7 +292,7 @@ export async function cleanInstall(result, ctx) {
       try {
         await checkRoot();
         const target = await ctx.safePath(root, file.path);
-        if (stamp(await fs.lstat(target)) !== file.identity)
+        if (stamp(await fs.lstat(target, EXACT)) !== file.identity)
           throw new Error("External replacement");
         await ctx.recycle(file.path);
       } catch {
@@ -299,7 +302,7 @@ export async function cleanInstall(result, ctx) {
       try {
         await checkRoot();
         const target = await ctx.safePath(root, directory.path);
-        if (stamp(await fs.lstat(target)) !== directory.identity)
+        if (stamp(await fs.lstat(target, EXACT)) !== directory.identity)
           throw new Error("External replacement");
         await fs.rmdir(target);
       } catch {

@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { unpackProviderZip } from "./launchpad-archives.mjs";
 import { checkedProviderUrl, USER_AGENT } from "./launchpad-network.mjs";
 import { compatibleJava, probeJava } from "./java-discovery.mjs";
+import { EXACT, sameFile } from "./file-identity.mjs";
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const MAX_DOWNLOAD = 512 * 1024 ** 2;
@@ -146,23 +147,17 @@ export function createJavaInstallation({
     const directory = await safePath(dataDir, "java-runtimes");
     await fs.mkdir(directory, { recursive: true });
     const identity = await fs.realpath(directory);
-    const stat = await fs.lstat(directory);
+    // Exact identities (file-identity.mjs): a repair removes the runtime folder
+    // it replaced, so it must never take another folder for that runtime.
+    const stat = await fs.lstat(directory, EXACT);
     if (
       stat.isSymbolicLink() ||
       !stat.isDirectory() ||
       (rootIdentity &&
-        (rootIdentity.path !== identity ||
-          rootIdentity.ino !== stat.ino ||
-          rootIdentity.dev !== stat.dev ||
-          rootIdentity.birthtimeMs !== stat.birthtimeMs))
+        (rootIdentity.path !== identity || !sameFile(stat, rootIdentity.stat)))
     )
       throw fail(409, "Managed Java storage changed. Restart MC Panel.");
-    rootIdentity ??= {
-      path: identity,
-      ino: stat.ino,
-      dev: stat.dev,
-      birthtimeMs: stat.birthtimeMs,
-    };
+    rootIdentity ??= { path: identity, stat };
     return identity;
   };
   const snapshot = (job) => (job ? structuredClone(job) : null);
@@ -207,7 +202,7 @@ export function createJavaInstallation({
       const directory = await root();
       const finalName = `temurin-${major}-windows-${architecture}-${pkg.sha256.slice(0, 16)}`;
       destination = await safePath(directory, finalName);
-      const existing = await fs.lstat(destination).catch((cause) => {
+      const existing = await fs.lstat(destination, EXACT).catch((cause) => {
         if (cause.code === "ENOENT") return null;
         throw cause;
       });
@@ -342,13 +337,14 @@ export function createJavaInstallation({
       // Re-resolve containment immediately before the one atomic promotion.
       await root();
       if (damaged) {
-        const current = await fs.lstat(await safePath(directory, finalName));
+        const current = await fs.lstat(
+          await safePath(directory, finalName),
+          EXACT,
+        );
         if (
           !current.isDirectory() ||
           current.isSymbolicLink() ||
-          current.ino !== damaged.ino ||
-          current.dev !== damaged.dev ||
-          current.birthtimeMs !== damaged.birthtimeMs
+          !sameFile(current, damaged)
         )
           throw fail(
             409,

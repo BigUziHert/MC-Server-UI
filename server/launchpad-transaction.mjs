@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { EXACT, identityRecord, matchesRecord } from "./file-identity.mjs";
 
 const absent = (cause) => cause.code === "ENOENT";
 const activeTransactions = new Set();
@@ -108,7 +109,7 @@ export async function createLaunchpadRecovery({
       ? await walk("", directories)
       : [...new Set(originals)];
     const stage = /^[a-f0-9-]{36}$/.test(planId ?? "")
-      ? await fs.lstat(await privatePath(planId)).catch(() => null)
+      ? await fs.lstat(await privatePath(planId), EXACT).catch(() => null)
       : null;
     try {
       for (const relative of paths) {
@@ -142,9 +143,9 @@ export async function createLaunchpadRecovery({
         receipts,
         configuration,
         wholeRoot,
-        stageIdentity: stage
-          ? { ino: stage.ino, dev: stage.dev, birthtimeMs: stage.birthtimeMs }
-          : null,
+        // Exact (file-identity.mjs). Records from earlier versions hold
+        // Number values, which still match as they did then.
+        stageIdentity: stage ? identityRecord(stage) : null,
       });
       activeTransactions.add(target);
     } catch (cause) {
@@ -166,13 +167,11 @@ export async function createLaunchpadRecovery({
         .catch(() => {});
     if (previous?.stageIdentity && /^[a-f0-9-]{36}$/.test(previous.planId)) {
       const stage = await privatePath(previous.planId);
-      const current = await fs.lstat(stage).catch(() => null);
+      const current = await fs.lstat(stage, EXACT).catch(() => null);
       if (
         current?.isDirectory() &&
         !current.isSymbolicLink() &&
-        current.ino === previous.stageIdentity.ino &&
-        current.dev === previous.stageIdentity.dev &&
-        current.birthtimeMs === previous.stageIdentity.birthtimeMs
+        matchesRecord(current, previous.stageIdentity)
       )
         await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
     }

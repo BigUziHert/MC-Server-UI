@@ -269,10 +269,10 @@ test("sparse searches skip nonmatching file metadata and batch ancestor checks",
     await f.write(`deep/tree/unrelated-${index}.log`);
   await f.write("deep/tree/wanted.json");
   let metadataReads = 0;
-  f.fileSystem.lstat = async (target) => {
+  f.fileSystem.lstat = async (target, ...options) => {
     metadataReads++;
     assert.ok(!String(target).includes("unrelated-"));
-    return fs.lstat(target);
+    return fs.lstat(target, ...options);
   };
   let ancestorChecks = 0;
   const service = createFileSearch({
@@ -304,12 +304,12 @@ test("search and folder listing overlap metadata reads with a bounded worker poo
   for (let index = 0; index < 64; index++) await f.write(`match-${index}.txt`);
   let active = 0,
     peak = 0;
-  f.fileSystem.lstat = async (target) => {
-    if (!String(target).includes("match-")) return fs.lstat(target);
+  f.fileSystem.lstat = async (target, ...options) => {
+    if (!String(target).includes("match-")) return fs.lstat(target, ...options);
     peak = Math.max(peak, ++active);
     try {
       await new Promise((resolve) => setTimeout(resolve, 2));
-      return await fs.lstat(target);
+      return await fs.lstat(target, ...options);
     } finally {
       active--;
     }
@@ -338,8 +338,8 @@ test("a folder replaced during a metadata batch is rejected before publishing ma
   const f = await fixture(t, { pageSize: 200, scanSize: 4000 });
   await f.write("nested/match.txt");
   let replaced = false;
-  f.fileSystem.lstat = async (target) => {
-    const stat = await fs.lstat(target);
+  f.fileSystem.lstat = async (target, ...options) => {
+    const stat = await fs.lstat(target, ...options);
     if (!replaced && String(target).endsWith("match.txt")) {
       replaced = true;
       await fs.rename(
@@ -362,14 +362,14 @@ test("aborting concurrent metadata drains the workers and releases the cursor", 
   const controller = new AbortController();
   let active = 0,
     reads = 0;
-  f.fileSystem.lstat = async (target) => {
-    if (!String(target).includes("match-")) return fs.lstat(target);
+  f.fileSystem.lstat = async (target, ...options) => {
+    if (!String(target).includes("match-")) return fs.lstat(target, ...options);
     active++;
     reads++;
     try {
       await new Promise((resolve) => setTimeout(resolve, 2));
       controller.abort();
-      return await fs.lstat(target);
+      return await fs.lstat(target, ...options);
     } finally {
       active--;
     }

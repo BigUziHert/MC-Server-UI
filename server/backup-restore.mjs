@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { t as list, x as extract } from "tar";
+import { EXACT, sameFile } from "./file-identity.mjs";
 import {
   assertInactiveOwner,
   claimBackupJournal,
@@ -37,6 +38,7 @@ async function cleanupWorkspace(workspace) {
 // Resolve an interrupted replacement before any caller creates a missing root.
 // The directory identities distinguish our two trees from external replacements;
 // ambiguous states remain untouched and make only this server unavailable.
+// Identities are exact: a "completed" verdict removes the original tree.
 export async function reconcileInterruptedRestores(serverDir) {
   const root = path.resolve(serverDir);
   const parent = path.dirname(root);
@@ -121,16 +123,14 @@ export async function reconcileInterruptedRestores(serverDir) {
   return recovered;
 }
 
+// `expected` is an exact stat or a journal identity (see backup-journal.mjs).
 async function renameDirectory(source, destination, expected) {
-  const original = expected ?? (await fs.lstat(source));
+  const original = expected ?? (await fs.lstat(source, EXACT));
   for (let attempt = 0; ; attempt++) {
-    const current = await fs.lstat(source);
+    const current = await fs.lstat(source, EXACT);
     if (
       !current.isDirectory() ||
-      current.isSymbolicLink() ||
-      current.dev !== original.dev ||
-      current.ino !== original.ino ||
-      current.birthtimeMs !== original.birthtimeMs ||
+      !sameIdentity(current, original) ||
       canonical(await fs.realpath(source)) !== canonical(source)
     )
       throw failure(
@@ -253,7 +253,7 @@ export async function restoreBackupArchive(
 ) {
   const root = path.resolve(serverDir);
   const parent = path.dirname(root);
-  const rootStat = await fs.lstat(root);
+  const rootStat = await fs.lstat(root, EXACT);
   if (
     parent === root ||
     rootStat.isSymbolicLink() ||
@@ -283,7 +283,7 @@ export async function restoreBackupArchive(
     ownerPid: process.pid,
     root,
     workspace,
-    workspaceIdentity: fileIdentity(await fs.lstat(workspace)),
+    workspaceIdentity: fileIdentity(await fs.lstat(workspace, EXACT)),
     original: fileIdentity(rootStat),
     staged: null,
     phase: "preparing",
@@ -314,7 +314,7 @@ export async function restoreBackupArchive(
         409,
         "There is not enough free space on the server's drive to safely restore this backup. Free space and try again.",
       );
-    await fs.mkdir(staged, { mode: rootStat.mode & 0o777 });
+    await fs.mkdir(staged, { mode: Number(rootStat.mode) & 0o777 });
     const extraction = archiveManifest();
     let extractionError;
     await extract({
@@ -334,18 +334,11 @@ export async function restoreBackupArchive(
     // Check the restored startup files before touching the live tree. Panel
     // launch settings are intentionally retained rather than silently restored.
     await validate?.(staged);
-    const stagedStat = await fs.lstat(staged);
-    restoredRoot = {
-      dev: stagedStat.dev,
-      ino: stagedStat.ino,
-      birthtimeMs: stagedStat.birthtimeMs,
-    };
-    const current = await fs.lstat(root);
+    restoredRoot = fileIdentity(await fs.lstat(staged, EXACT));
+    const current = await fs.lstat(root, EXACT);
     if (
       current.isSymbolicLink() ||
-      current.dev !== rootStat.dev ||
-      current.ino !== rootStat.ino ||
-      current.birthtimeMs !== rootStat.birthtimeMs ||
+      !sameFile(current, rootStat) ||
       canonical(await fs.realpath(root)) !== canonical(root)
     )
       throw failure(

@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { EXACT, sameFile } from "./file-identity.mjs";
 import {
   normalizeAuthorLinks,
   safeProjectUrl,
@@ -164,7 +165,7 @@ export async function createLaunchpadMetadataCache({
   };
   try {
     const target = await pathFor(filename);
-    const before = await fs.lstat(target);
+    const before = await fs.lstat(target, EXACT);
     if (
       before.isFile() &&
       !before.isSymbolicLink() &&
@@ -172,8 +173,8 @@ export async function createLaunchpadMetadataCache({
     ) {
       const handle = await fs.open(target, "r");
       try {
-        const opened = await handle.stat();
-        if (opened.ino === before.ino && opened.dev === before.dev) {
+        const opened = await handle.stat(EXACT);
+        if (sameFile(opened, before)) {
           // Bound the read even if another process grows the cache after lstat.
           const buffer = Buffer.alloc(maximumBytes + 1);
           let length = 0;
