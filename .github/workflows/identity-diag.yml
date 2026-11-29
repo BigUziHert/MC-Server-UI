@@ -29,6 +29,46 @@ jobs:
           architecture: x64
           package-manager-cache: false
 
+      - name: Install pinned pnpm
+        uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
+        with:
+          run_install: false
+          cache: true
+          cache_dependency_path: pnpm-lock.yaml
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Repeat the changed identity tests (12 runs)
+        run: |
+          $failures = 0
+          $files = @(
+            'server/file-identity.test.mjs',
+            'server/file-transfer.test.mjs',
+            'server/launchpad-network.test.mjs',
+            'server/launchpad-transaction.test.mjs',
+            'server/backup-location.test.mjs',
+            'server/backup-recovery.test.mjs',
+            'server/recycle-bin.test.mjs',
+            'server/file-search.test.mjs',
+            'server/file-download.test.mjs',
+            'desktop/file-clipboard.test.mjs',
+            'desktop/connection-store.test.mjs'
+          )
+          for ($i = 1; $i -le 12; $i++) {
+            node --test --test-timeout=60000 --test-reporter=dot @files *> "run-$i.log"
+            $code = $LASTEXITCODE
+            node --test --test-timeout=60000 --test-reporter=dot --test-name-pattern="activation" server/launchpad.test.mjs *> "activation-$i.log"
+            if ($LASTEXITCODE -ne 0) { $code = 1; Get-Content "activation-$i.log" -Tail 30 }
+            Write-Output "=== run $i exit $code"
+            if ($code -ne 0) {
+              $failures++
+              Get-Content "run-$i.log" | Select-String -Pattern 'not ok|Error|expected|actual|✖' | Select-Object -First 30 | ForEach-Object { $_.Line }
+            }
+          }
+          Write-Output "=== failures $failures"
+          exit $failures
+
       - name: Create ReFS, FAT32 and exFAT volumes
         run: |
           $specs = @(
