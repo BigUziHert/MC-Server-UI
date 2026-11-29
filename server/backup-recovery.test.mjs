@@ -13,6 +13,7 @@ import {
   ORIGINAL_ID,
   fileIdCollision,
 } from "./fixtures/file-id-collision.mjs";
+import { fatFileIds } from "./fixtures/fat-file-ids.mjs";
 
 async function fixture(t) {
   const directory = await fs.realpath(
@@ -34,7 +35,7 @@ async function fixture(t) {
   return { directory, dataDir, serverDir, archive };
 }
 
-async function crash(mode, { dataDir, serverDir, archive }) {
+async function crash(mode, { dataDir, serverDir, archive }, env = {}) {
   const child = spawn(
     process.execPath,
     [
@@ -44,7 +45,11 @@ async function crash(mode, { dataDir, serverDir, archive }) {
       serverDir,
       archive,
     ],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+    {
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, ...env },
+    },
   );
   let output = "";
   child.stdout.on("data", (chunk) => (output += chunk));
@@ -127,6 +132,135 @@ for (const boundary of [
         ),
       );
     });
+
+for (const boundary of [
+  "before-first",
+  "after-first",
+  "before-second",
+  "after-second",
+  "cleanup",
+])
+  test(`restore crash ${boundary} where moving a folder changes its ID (FAT32, exFAT): startup recovers the right tree`, async (t) => {
+    // The restore moves both folders to another folder, which gives each a
+    // new ID there. A kill after the first move can precede journaling it.
+    const context = await fixture(t);
+    await crash(`restore-${boundary}`, context, {
+      MC_TEST_FAT_ROOT: context.directory,
+    });
+    t.mock.method(
+      fs,
+      "lstat",
+      fatFileIds({ root: context.directory }).wrap(fs.lstat),
+    );
+    const workspace = (await fs.readdir(context.dataDir)).find((name) =>
+      name.startsWith(".server-restore-"),
+    );
+    const record = JSON.parse(
+      await fs.readFile(
+        path.join(context.dataDir, workspace, "transaction.json"),
+        "utf8",
+      ),
+    );
+    assert.ok(record.marker, "The restore must detect the modeled volume.");
+    const panel = await boot(context);
+    await panel.close();
+    assert.equal(
+      await fs.readFile(path.join(context.serverDir, "world.dat"), "utf8"),
+      ["after-second", "cleanup"].includes(boundary)
+        ? "backup world"
+        : "current world",
+    );
+    assert.deepEqual(
+      (await fs.readdir(context.serverDir)).filter((name) =>
+        name.startsWith(".mc-server-ui-restore-"),
+      ),
+      [],
+    );
+    assert.equal(
+      (await fs.readdir(context.dataDir)).some((name) =>
+        name.startsWith(".server-restore-"),
+      ),
+      false,
+    );
+    assert.deepEqual(await reconcileInterruptedRestores(context.serverDir), []);
+    t.mock.restoreAll();
+  });
+
+test("an interrupted restore where moving a folder changes its ID never deletes an unverified original", async (t) => {
+  // After the original's move was journaled, a different folder in its place
+  // must not pass as it, even though the restored tree is active.
+  const context = await fixture(t);
+  await crash("restore-after-second", context, {
+    MC_TEST_FAT_ROOT: context.directory,
+  });
+  const workspace = path.join(
+    context.dataDir,
+    (await fs.readdir(context.dataDir)).find((name) =>
+      name.startsWith(".server-restore-"),
+    ),
+  );
+  await fs.rename(
+    path.join(workspace, "previous"),
+    path.join(context.directory, "moved-original"),
+  );
+  await fs.mkdir(path.join(workspace, "previous"));
+  await fs.writeFile(path.join(workspace, "previous", "other.txt"), "keep");
+  t.mock.method(
+    fs,
+    "lstat",
+    fatFileIds({ root: context.directory }).wrap(fs.lstat),
+  );
+  await assert.rejects(
+    reconcileInterruptedRestores(context.serverDir),
+    /unexpected identity/,
+  );
+  t.mock.restoreAll();
+  assert.equal(
+    await fs.readFile(path.join(workspace, "previous", "other.txt"), "utf8"),
+    "keep",
+  );
+  assert.equal(
+    await fs.readFile(path.join(context.serverDir, "world.dat"), "utf8"),
+    "backup world",
+  );
+});
+
+test("an interrupted restore where moving a folder changes its ID never adopts a folder without its marker", async (t) => {
+  const context = await fixture(t);
+  await crash("restore-after-second", context, {
+    MC_TEST_FAT_ROOT: context.directory,
+  });
+  await fs.rename(
+    context.serverDir,
+    path.join(context.directory, "moved-restore"),
+  );
+  await fs.mkdir(context.serverDir);
+  await fs.writeFile(path.join(context.serverDir, "external.txt"), "keep");
+  t.mock.method(
+    fs,
+    "lstat",
+    fatFileIds({ root: context.directory }).wrap(fs.lstat),
+  );
+  await assert.rejects(
+    reconcileInterruptedRestores(context.serverDir),
+    /unexpected identity/,
+  );
+  t.mock.restoreAll();
+  assert.equal(
+    await fs.readFile(path.join(context.serverDir, "external.txt"), "utf8"),
+    "keep",
+  );
+  const workspace = (await fs.readdir(context.dataDir)).find((name) =>
+    name.startsWith(".server-restore-"),
+  );
+  assert.equal(
+    await fs.readFile(
+      path.join(context.dataDir, workspace, "previous", "world.dat"),
+      "utf8",
+    ),
+    "current world",
+  );
+});
 
 test("interrupted restore never overwrites an externally recreated destination", async (t) => {
   const context = await fixture(t);

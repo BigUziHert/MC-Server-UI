@@ -11,6 +11,7 @@ import { createBackupArchive } from "./backup-archive.mjs";
 import { createPanel } from "./index.mjs";
 import { requiredPermissions } from "./remote-access.mjs";
 import { randomUUID } from "node:crypto";
+import { fatFileIds } from "./fixtures/fat-file-ids.mjs";
 
 async function fixture(t) {
   const directory = await fs.realpath(
@@ -915,3 +916,122 @@ for (const replacementTime of ["before restore", "after promotion"]) {
     t.mock.restoreAll();
   });
 }
+
+// FAT32 and exFAT folder IDs change when a folder moves to another folder,
+// which both of a restore's folders do (see fixtures/fat-file-ids.mjs).
+test("a restore where moving a folder changes its ID (FAT32, exFAT) is adopted and the Recycle Bin keeps working", async (t) => {
+  const { serverDir, directory, boot } = await fixture(t);
+  t.mock.method(fs, "lstat", fatFileIds({ root: directory }).wrap(fs.lstat));
+  const panel = await boot();
+  await fs.writeFile(path.join(serverDir, "world.dat"), "saved world");
+  const backup = await panel.request("/api/backups", { name: "FAT restore" });
+  assert.equal(backup.status, 201, JSON.stringify(backup));
+  await fs.writeFile(path.join(serverDir, "world.dat"), "current world");
+  const restored = await panel.request(
+    `/api/backups/${backup.body.id}/restore`,
+    { confirm: true, requestId: randomUUID() },
+  );
+  assert.equal(restored.status, 200, JSON.stringify(restored));
+  assert.equal(restored.body.warning, null);
+  assert.equal(
+    await fs.readFile(path.join(serverDir, "world.dat"), "utf8"),
+    "saved world",
+  );
+  assert.deepEqual(
+    (await fs.readdir(serverDir)).filter((name) =>
+      name.startsWith(".mc-server-ui-restore-"),
+    ),
+    [],
+  );
+  assert.equal(
+    (await fs.readdir(directory)).some((name) => name.includes("-restore-")),
+    false,
+  );
+  const deleted = await panel.request(
+    "/api/files?path=world.dat",
+    {},
+    "DELETE",
+  );
+  assert.equal(deleted.status, 200, JSON.stringify(deleted));
+  const recovered = await panel.request(
+    `/api/files/recycle-bin/${deleted.body.recycled.id}/restore`,
+    {},
+  );
+  assert.equal(recovered.status, 200, JSON.stringify(recovered));
+  assert.equal(
+    await fs.readFile(path.join(serverDir, "world.dat"), "utf8"),
+    "saved world",
+  );
+  t.mock.restoreAll();
+});
+
+test("a failed replacement where moving a folder changes its ID still rolls the original tree back", async (t) => {
+  const { serverDir, archive, directory } = await fixture(t);
+  const file = path.join(serverDir, "world.dat");
+  await fs.writeFile(file, "backup world");
+  await createBackupArchive(serverDir, archive);
+  await fs.writeFile(file, "current world");
+  t.mock.method(fs, "lstat", fatFileIds({ root: directory }).wrap(fs.lstat));
+  const rename = fs.rename.bind(fs);
+  t.mock.method(fs, "rename", async (source, target) => {
+    if (path.basename(source) === "restored" && target === serverDir)
+      throw Object.assign(new Error("Fixture replacement denied"), {
+        code: "EPERM",
+      });
+    return rename(source, target);
+  });
+  await assert.rejects(
+    restoreBackupArchive(serverDir, archive),
+    /original files were restored/,
+  );
+  t.mock.restoreAll();
+  assert.equal(await fs.readFile(file, "utf8"), "current world");
+  assert.equal(
+    (await fs.readdir(directory)).some((item) => item.includes("-restore-")),
+    false,
+  );
+});
+
+for (const volume of ["keeps", "changes"])
+  test(`a folder substituted right after promotion is not adopted where moving a folder ${volume} its ID`, async (t) => {
+    const { serverDir, archive, directory } = await fixture(t);
+    await fs.writeFile(path.join(serverDir, "world.dat"), "backup world");
+    await createBackupArchive(serverDir, archive);
+    await fs.writeFile(path.join(serverDir, "world.dat"), "current world");
+    if (volume === "changes")
+      t.mock.method(
+        fs,
+        "lstat",
+        fatFileIds({ root: directory }).wrap(fs.lstat),
+      );
+    const rename = fs.rename.bind(fs);
+    const parked = path.join(directory, "parked-restore");
+    t.mock.method(fs, "rename", async (source, target) => {
+      await rename(source, target);
+      if (path.basename(source) === "restored" && target === serverDir) {
+        await rename(serverDir, parked);
+        await fs.mkdir(serverDir);
+        await fs.writeFile(path.join(serverDir, "other.txt"), "keep");
+      }
+    });
+    await assert.rejects(
+      restoreBackupArchive(serverDir, archive),
+      /original server files are preserved at/,
+    );
+    t.mock.restoreAll();
+    assert.deepEqual(await fs.readdir(serverDir), ["other.txt"]);
+    assert.equal(
+      await fs.readFile(path.join(parked, "world.dat"), "utf8"),
+      "backup world",
+    );
+    const workspace = (await fs.readdir(directory)).find((name) =>
+      name.includes("-restore-"),
+    );
+    assert.equal(
+      await fs.readFile(
+        path.join(directory, workspace, "previous", "world.dat"),
+        "utf8",
+      ),
+      "current world",
+    );
+  });

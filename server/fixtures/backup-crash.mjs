@@ -5,6 +5,13 @@ import { createPanel } from "../index.mjs";
 import { restoreBackupArchive } from "../backup-restore.mjs";
 
 const [mode, dataDir, serverDir, archive] = process.argv.slice(2);
+// Model FAT32/exFAT folder IDs, which change when a folder moves.
+if (process.env.MC_TEST_FAT_ROOT) {
+  const { fatFileIds } = await import("./fat-file-ids.mjs");
+  fs.lstat = fatFileIds({ root: process.env.MC_TEST_FAT_ROOT }).wrap(
+    fs.lstat.bind(fs),
+  );
+}
 const exit = () => process.exit(71);
 const rename = fs.rename.bind(fs);
 let published = false;

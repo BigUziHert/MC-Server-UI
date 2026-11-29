@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { randomBytes, randomUUID } from "node:crypto";
 import { t as list, x as extract } from "tar";
 import { EXACT, sameFile } from "./file-identity.mjs";
 import {
@@ -18,6 +19,55 @@ const failure = (status, message, cause) =>
 const canonical = (value) =>
   process.platform === "win32" ? value.toLowerCase() : value;
 const sharingRetryDelays = [50, 100, 200, 400, 800, 1000, 1000, 1000];
+
+// FAT32 and exFAT file IDs are directory-entry offsets: a folder keeps its ID
+// when renamed within its folder, but gets a new one when it moves to another
+// folder, as both of a restore's folders do. Windows CI measured this on every
+// attempt, while NTFS and ReFS kept the ID. Move an empty folder the same way
+// inside the private workspace to learn which applies before touching the
+// server. Leftovers are removed with the workspace.
+async function movesKeepFolderIdentity(workspace) {
+  const source = path.join(workspace, "probe");
+  const moved = path.join(workspace, "probe-moved");
+  await fs.mkdir(source);
+  await fs.mkdir(path.join(source, "folder"));
+  const before = await fs.lstat(path.join(source, "folder"), EXACT);
+  await fs.rename(path.join(source, "folder"), moved);
+  return sameFile(await fs.lstat(moved, EXACT), before);
+}
+
+// Where moves change folder IDs, the promoted tree is recognized by a marker
+// file with a random name and token that only this restore wrote into it.
+const markerName =
+  /^\.mc-server-ui-restore-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+async function holdsMarker(directory, marker) {
+  if (
+    !marker ||
+    typeof marker.name !== "string" ||
+    !markerName.test(marker.name) ||
+    typeof marker.token !== "string" ||
+    !/^[0-9a-f]{64}$/.test(marker.token)
+  )
+    return false;
+  const file = path.join(directory, marker.name);
+  const stat = await optionalStat(file);
+  return (
+    !!stat &&
+    stat.isFile() &&
+    !stat.isSymbolicLink() &&
+    stat.size === BigInt(marker.token.length) &&
+    (await fs.readFile(file, "utf8")) === marker.token
+  );
+}
+const removeMarker = async (directory, marker) => {
+  if (!markerName.test(marker?.name ?? "")) return;
+  await fs.rm(path.join(directory, marker.name), {
+    force: true,
+    maxRetries: 6,
+    retryDelay: 100,
+  });
+  await syncDirectory(directory);
+};
 
 async function cleanupWorkspace(workspace) {
   // Keep the journal until all large tree cleanup is complete. A kill during
@@ -92,24 +142,47 @@ export async function reconcileInterruptedRestores(serverDir) {
       optionalStat(previous),
       optionalStat(staged),
     ]);
+    // Where moves change folder IDs, the journal also holds the identities the
+    // folders had after each move, and the promoted tree holds the marker.
+    const original = [record.original, record.previous].find((identity) =>
+      sameIdentity(old, identity),
+    );
+    // A kill right after the original moved can precede journaling its new
+    // identity there. Moving it back deletes nothing, so a folder this restore
+    // put in its private workspace may be moved back unverified on such
+    // volumes; deleting it ("completed") still requires its identity.
+    const unjournaledOriginal =
+      !!record.marker &&
+      !record.previous &&
+      !!old &&
+      old.isDirectory() &&
+      !old.isSymbolicLink() &&
+      String(old.dev) === String(record.original?.dev);
+    const promoted =
+      !!live &&
+      live.isDirectory() &&
+      !live.isSymbolicLink() &&
+      (sameIdentity(live, record.staged) ||
+        sameIdentity(live, record.active) ||
+        (!!record.marker &&
+          canonical(await fs.realpath(root)) === canonical(root) &&
+          String(live.dev) === String(record.staged?.dev) &&
+          (await holdsMarker(root, record.marker))));
     let detail;
     if (sameIdentity(live, record.original) && !old) {
       detail =
         "The interrupted restore did not replace the server; the original files remain active.";
     } else if (
       !live &&
-      sameIdentity(old, record.original) &&
+      (original || unjournaledOriginal) &&
       sameIdentity(pending, record.staged)
     ) {
-      await renameDirectory(previous, root, record.original);
+      await renameDirectory(previous, root, original ?? old);
       await syncDirectory(parent);
       detail =
         "The interrupted restore was rolled back; the original server files are active.";
-    } else if (
-      sameIdentity(live, record.staged) &&
-      !pending &&
-      (!old || sameIdentity(old, record.original))
-    ) {
+    } else if (promoted && !pending && (!old || original)) {
+      if (record.marker) await removeMarker(root, record.marker);
       detail =
         "The interrupted restore had completed replacement; the restored server files are active.";
     } else
@@ -292,8 +365,11 @@ export async function restoreBackupArchive(
   let restored = false;
   let restoredRoot;
   let restoreError;
+  let marker;
+  let warning = null;
   try {
     await persistJournal(journal, transaction);
+    const keepsIdentity = await movesKeepFolderIdentity(workspace);
     const available = await fs.statfs(parent);
     if (available.bavail * available.bsize < archiveStat.size)
       throw failure(
@@ -334,7 +410,18 @@ export async function restoreBackupArchive(
     // Check the restored startup files before touching the live tree. Panel
     // launch settings are intentionally retained rather than silently restored.
     await validate?.(staged);
-    restoredRoot = fileIdentity(await fs.lstat(staged, EXACT));
+    if (!keepsIdentity) {
+      marker = {
+        name: `.mc-server-ui-restore-${randomUUID()}`,
+        token: randomBytes(32).toString("hex"),
+      };
+      await fs.writeFile(path.join(staged, marker.name), marker.token, {
+        flag: "wx",
+        flush: true,
+      });
+      transaction.marker = marker;
+    }
+    const stagedRoot = fileIdentity(await fs.lstat(staged, EXACT));
     const current = await fs.lstat(root, EXACT);
     if (
       current.isSymbolicLink() ||
@@ -345,7 +432,7 @@ export async function restoreBackupArchive(
         409,
         "The server folder changed during restore. Try again.",
       );
-    transaction.staged = restoredRoot;
+    transaction.staged = stagedRoot;
     transaction.phase = "replacing";
     await persistJournal(journal, transaction);
     try {
@@ -357,13 +444,43 @@ export async function restoreBackupArchive(
         cause,
       );
     }
+    // Where moves change folder IDs, the original's new identity is the one
+    // this rename just gave it inside the private workspace.
+    let original = rootStat;
     try {
+      if (!keepsIdentity) {
+        const moved = await fs.lstat(previous, EXACT);
+        if (
+          !moved.isDirectory() ||
+          moved.isSymbolicLink() ||
+          moved.dev !== rootStat.dev
+        )
+          throw failure(409, "The original server folder changed.");
+        original = moved;
+        transaction.previous = fileIdentity(moved);
+        await persistJournal(journal, transaction);
+      }
       await syncDirectory(parent);
-      await renameDirectory(staged, root, restoredRoot);
+      await renameDirectory(staged, root, stagedRoot);
       await syncDirectory(parent);
+      // Callers adopt only the tree this transaction promoted, as it is now.
+      const active = await fs.lstat(root, EXACT);
+      if (
+        !active.isDirectory() ||
+        active.isSymbolicLink() ||
+        canonical(await fs.realpath(root)) !== canonical(root) ||
+        !(
+          sameFile(active, stagedRoot) ||
+          (marker &&
+            String(active.dev) === stagedRoot.dev &&
+            (await holdsMarker(root, marker)))
+        )
+      )
+        throw failure(409, "The server folder changed during restore.");
+      restoredRoot = fileIdentity(active);
     } catch (cause) {
       try {
-        await renameDirectory(previous, root, rootStat);
+        await renameDirectory(previous, root, original);
       } catch (rollback) {
         preserveWorkspace = true;
         throw failure(
@@ -379,6 +496,18 @@ export async function restoreBackupArchive(
       );
     }
     restored = true;
+    if (marker) {
+      // Journal the promoted identity before the marker goes, so a later
+      // reconciliation can still recognize the restored tree.
+      try {
+        transaction.active = restoredRoot;
+        transaction.phase = "replaced";
+        await persistJournal(journal, transaction);
+        await removeMarker(root, marker);
+      } catch (cause) {
+        warning = `The backup was restored, but a temporary file could not be removed from the server folder. Delete ${path.join(root, marker.name)} before starting the server. ${cause.message}`;
+      }
+    }
   } catch (cause) {
     restoreError =
       cause.code === "ENOSPC"
@@ -401,7 +530,12 @@ export async function restoreBackupArchive(
           if (restored)
             return {
               restoredRoot,
-              warning: `The backup was restored, but temporary restore files could not be removed from ${workspace}. ${cause.message}`,
+              warning: [
+                warning,
+                `The backup was restored, but temporary restore files could not be removed from ${workspace}. ${cause.message}`,
+              ]
+                .filter(Boolean)
+                .join(" "),
             };
           if (!restoreError) throw cause;
           restoreError.message += ` Temporary restore files remain at ${workspace} because Windows or another application still has them open.`;
@@ -411,7 +545,7 @@ export async function restoreBackupArchive(
       releaseJournal();
     }
   }
-  // Callers may adopt only the staged directory this transaction promoted.
-  // Do not recapture a potentially externally replaced live root after cleanup.
-  return { warning: null, restoredRoot };
+  // Callers may adopt only the identity verified right after promotion. Do not
+  // recapture a potentially externally replaced live root after cleanup.
+  return { warning, restoredRoot };
 }
