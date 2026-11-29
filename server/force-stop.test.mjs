@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { spawn } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
 import { createPanel, terminateProcessTree } from "./index.mjs";
@@ -28,6 +28,10 @@ async function fixture(t, options = {}) {
   const panel = await createPanel({
     dataDir: root,
     jar: "server.jar",
+    // A run.bat launcher instead of Java started directly.
+    ...(options.launcher
+      ? { launchType: "script", launchScript: "run.bat" }
+      : {}),
     useEnvironment: false,
     scheduler: false,
     stopTimeoutMs: 20,
@@ -81,6 +85,11 @@ async function fixture(t, options = {}) {
   });
   await fs.writeFile(path.join(panel.serverDir, "server.jar"), "fixture");
   await fs.writeFile(path.join(panel.serverDir, "eula.txt"), "eula=true\n");
+  if (options.launcher)
+    await fs.writeFile(
+      path.join(panel.serverDir, "run.bat"),
+      "@echo off\r\njava -jar server.jar nogui\r\npause\r\n",
+    );
   const listener = await new Promise((resolve) => {
     const server = panel.app.listen(0, "127.0.0.1", () => resolve(server));
   });
@@ -295,6 +304,85 @@ for (const remainingExitsNaturally of [false, true]) {
   );
 }
 
+test(
+  "Windows records the tree before Force Stop only for launchers",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    for (const launcher of [false, true]) {
+      let snapshots = 0;
+      const f = await fixture(t, {
+        launcher,
+        createWindowsProcessTree: (child, settings) =>
+          createWindowsProcessTree(child, {
+            ...settings,
+            readSnapshot: async () => {
+              snapshots++;
+              return [];
+            },
+          }),
+      });
+      if (launcher) await eventually(() => snapshots >= 2);
+      const beforeStop = snapshots;
+      assert.equal((await f.power("stop")).status, 200);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (launcher) assert.ok(snapshots > beforeStop, "a stop refreshes it");
+      // Java started directly is the server process itself.
+      else assert.equal(snapshots, 0);
+    }
+  },
+);
+
+test(
+  "Windows Force Stop ends a server process whose launcher exited first",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    let rows = [];
+    let snapshots = 0;
+    const targeted = [];
+    const f = await fixture(t, {
+      launcher: true,
+      createWindowsProcessTree: (child, { startedAt }) => {
+        const createdAt = String(
+          621355968000000000n + BigInt(startedAt) * 10000n,
+        );
+        rows = [
+          { pid: child.pid, parentPid: 1, createdAt },
+          {
+            pid: child.pid + 100,
+            parentPid: child.pid,
+            createdAt: String(BigInt(createdAt) + 10000n),
+          },
+        ];
+        return createWindowsProcessTree(child, {
+          startedAt,
+          readSnapshot: async () => {
+            snapshots++;
+            return rows;
+          },
+          killProcesses: async (owned) => {
+            targeted.push(owned.map((row) => row.pid));
+            rows = [];
+            // The server process held the launcher's output pipes open.
+            setImmediate(() => child.emit("close", 1));
+          },
+        });
+      },
+    });
+    // The panel recorded the tree at start and once the server was running.
+    await eventually(() => snapshots >= 2);
+    assert.equal((await f.power("stop")).status, 200);
+    const child = f.children[0];
+    rows = rows.filter((row) => row.pid !== child.pid);
+    child.emit("exit", 1);
+    assert.equal((await f.request("/api/server")).body.status, "stopping");
+    const forced = await f.power("force-stop", { confirmed: true });
+    assert.equal(forced.status, 200, JSON.stringify(forced));
+    assert.deepEqual(targeted, [[child.pid + 100]]);
+    assert.equal(f.killers.length, 0, "Never use the exited launcher PID");
+    assert.equal((await f.request("/api/server")).body.status, "offline");
+  },
+);
+
 test("a hung taskkill helper times out without targeting unrelated processes", async () => {
   const helper = new EventEmitter();
   let helperStopped = false;
@@ -320,23 +408,30 @@ test("a hung taskkill helper times out without targeting unrelated processes", a
   assert.equal(helperStopped, true);
 });
 
-test(
-  "real Windows Force Stop ends a hung saving batch tree and leaves unrelated processes running",
-  { skip: process.platform !== "win32", timeout: 90000 },
-  async (t) => {
-    const root = await fs.mkdtemp(
-      path.join(await fs.realpath(os.tmpdir()), "mc-force-stop-real-"),
-    );
-    const serverDir = path.join(root, "server");
-    await fs.mkdir(serverDir);
-    await fs.writeFile(path.join(serverDir, "eula.txt"), "eula=true\n");
-    await fs.writeFile(
-      path.join(serverDir, "run.bat"),
-      `@echo off\r\n"${process.execPath}" "%~dp0hung-server.mjs"\r\npause\r\n`,
-    );
-    await fs.writeFile(
-      path.join(serverDir, "hung-server.mjs"),
-      `
+async function until(check, timeoutMs = 30000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > deadline) assert.fail("Timed out waiting for the server");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+// Starts run.bat with a Node stand-in for Minecraft that announces shutdown
+// on "stop" but never exits, like a server hung while saving its world.
+async function startHungBatchServer(t) {
+  const root = await fs.mkdtemp(
+    path.join(await fs.realpath(os.tmpdir()), "mc-force-stop-real-"),
+  );
+  const serverDir = path.join(root, "server");
+  await fs.mkdir(serverDir);
+  await fs.writeFile(path.join(serverDir, "eula.txt"), "eula=true\n");
+  await fs.writeFile(
+    path.join(serverDir, "run.bat"),
+    `@echo off\r\n"${process.execPath}" "%~dp0hung-server.mjs"\r\npause\r\n`,
+  );
+  await fs.writeFile(
+    path.join(serverDir, "hung-server.mjs"),
+    `
 import { createInterface } from 'node:readline';
 import { writeFileSync } from 'node:fs';
 writeFileSync('server.pid', String(process.pid));
@@ -346,122 +441,173 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (line.trim() === 'stop') console.log('[Server thread/INFO]: Stopping server');
 });
 `,
+  );
+  const unrelated = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000)"],
+    { windowsHide: true, stdio: "ignore" },
+  );
+  let child;
+  let observations = 0;
+  let serverPid;
+  let serverStopped = false;
+  const panel = await createPanel({
+    dataDir: path.join(root, "panel"),
+    serverDir,
+    mode: "live",
+    existingServerDir: true,
+    launchType: "script",
+    launchScript: "run.bat",
+    useEnvironment: false,
+    scheduler: false,
+    stopTimeoutMs: 20,
+    // Process-tree enumeration is slower on a busy Windows desktop than the
+    // mocked timeout checks above. Keep this integration deadline bounded.
+    forceStopTimeoutMs: 20000,
+    telemetry: { reset() {}, sample: async () => ({ available: false }) },
+    publicAddress: { resolve: async () => null },
+    spawnServer: (...args) => {
+      child = spawn(...args);
+      return child;
+    },
+    // The real tracker, counting finished observations so a test can wait
+    // until the panel has recorded the tree.
+    createWindowsProcessTree: (tracked, settings) => {
+      const tree = createWindowsProcessTree(tracked, settings);
+      return {
+        ...tree,
+        observe: () =>
+          tree.observe().then(() => {
+            observations++;
+          }),
+      };
+    },
+  });
+  const listener = await new Promise((resolve) => {
+    const server = panel.app.listen(0, "127.0.0.1", () => resolve(server));
+  });
+  const request = async (route, init = {}) => {
+    const response = await fetch(
+      `http://127.0.0.1:${listener.address().port}${route}`,
+      { ...init, headers: { "Content-Type": "application/json" } },
     );
-    const unrelated = spawn(
-      process.execPath,
-      ["-e", "setInterval(() => {}, 1000)"],
-      { windowsHide: true, stdio: "ignore" },
-    );
-    let child;
-    const panel = await createPanel({
-      dataDir: path.join(root, "panel"),
-      serverDir,
-      mode: "live",
-      existingServerDir: true,
-      launchType: "script",
-      launchScript: "run.bat",
-      useEnvironment: false,
-      scheduler: false,
-      stopTimeoutMs: 20,
-      // Process-tree enumeration is slower on a busy Windows desktop than the
-      // mocked timeout checks above. Keep this integration deadline bounded.
-      forceStopTimeoutMs: 20000,
-      telemetry: { reset() {}, sample: async () => ({ available: false }) },
-      publicAddress: { resolve: async () => null },
-      spawnServer: (...args) => {
-        child = spawn(...args);
-        return child;
-      },
-    });
-    const listener = await new Promise((resolve) => {
-      const server = panel.app.listen(0, "127.0.0.1", () => resolve(server));
-    });
-    const request = async (route, init = {}) => {
-      const response = await fetch(
-        `http://127.0.0.1:${listener.address().port}${route}`,
-        { ...init, headers: { "Content-Type": "application/json" } },
-      );
-      return { status: response.status, body: await response.json() };
-    };
-    t.after(async () => {
-      let terminationError;
-      try {
-        if (child && child.exitCode === null && child.signalCode === null)
-          await terminateProcessTree(child, { tree: true, timeoutMs: 20000 });
-      } catch (cause) {
-        terminationError = cause;
-        // A failed taskkill must not leak the deliberately hung test process or
-        // prevent the listener and unrelated-process fixture from being closed.
-        const ownedPid = Number(
-          await fs
-            .readFile(path.join(serverDir, "server.pid"), "utf8")
-            .catch(() => ""),
-        );
-        if (Number.isSafeInteger(ownedPid) && ownedPid > 0) {
-          try {
-            process.kill(ownedPid);
-          } catch (error) {
-            if (error.code !== "ESRCH") throw error;
-          }
-        }
-        child.kill();
-      } finally {
-        unrelated.kill();
-        listener.closeAllConnections();
-        await Promise.all([
-          panel.close(),
-          new Promise((resolve) => listener.close(resolve)),
-        ]);
+    return { status: response.status, body: await response.json() };
+  };
+  const power = (action, extra = {}) =>
+    request("/api/server/power", json({ action, ...extra }));
+  const panelLog = async () =>
+    (await request("/api/console")).body.lines
+      .map((line) => line.message)
+      .filter((message) => message.startsWith("[Panel]"))
+      .join("\n");
+  t.after(async () => {
+    let terminationError;
+    let treeStopped = false;
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        await terminateProcessTree(child, { tree: true, timeoutMs: 20000 });
+        treeStopped = true;
       }
-      assert.equal(path.dirname(root), await fs.realpath(os.tmpdir()));
-      assert.ok(path.basename(root).startsWith("mc-force-stop-real-"));
-      await fs.rm(root, { recursive: true, force: true });
-      if (terminationError) throw terminationError;
-    });
-    assert.equal(
-      (await request("/api/server/power", json({ action: "start" }))).status,
-      200,
-    );
-    await eventually(
-      async () => (await request("/api/server")).body.status === "running",
-    );
-    const serverPid = Number(
-      await fs.readFile(path.join(serverDir, "server.pid"), "utf8"),
-    );
-    assert.equal(
-      (await request("/api/server/power", json({ action: "stop" }))).status,
-      200,
-    );
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    assert.equal((await request("/api/server")).body.status, "stopping");
-    assert.doesNotThrow(() => process.kill(serverPid, 0));
-    // A 503 means this attempt could not confirm the tree stopped (for example
-    // a process was still exiting during the check on a busy runner) and asks
-    // for another Force Stop. Retry as a user would, and record the panel's
-    // reason so a repeated failure shows its cause.
-    const panelLog = async () =>
-      (await request("/api/console")).body.lines
-        .map((line) => line.message)
-        .filter((message) => message.startsWith("[Panel]"))
-        .join("\n");
-    let forced;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      forced = await request(
-        "/api/server/power",
-        json({ action: "force-stop", confirmed: true }),
-      );
-      if (forced.status !== 503) break;
-      t.diagnostic(
-        `Force Stop attempt ${attempt} returned 503:\n${await panelLog()}`,
-      );
+    } catch (cause) {
+      terminationError = cause;
+      child.kill();
     }
-    assert.equal(
-      forced.status,
-      200,
-      `${JSON.stringify(forced)}\n${await panelLog()}`,
-    );
-    assert.equal(forced.body.status, "offline");
-    assert.throws(() => process.kill(serverPid, 0), { code: "ESRCH" });
-    assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+    try {
+      // A failed taskkill, or a launcher that exited first, must not leak the
+      // deliberately hung server process. Use its PID only while the test has
+      // not seen it end, since Windows may then give the PID to another process.
+      if (serverPid && !serverStopped && !treeStopped) {
+        try {
+          process.kill(serverPid);
+        } catch (error) {
+          if (error.code !== "ESRCH") throw error;
+        }
+      }
+    } finally {
+      unrelated.kill();
+      listener.closeAllConnections();
+      await Promise.all([
+        panel.close(),
+        new Promise((resolve) => listener.close(resolve)),
+      ]);
+    }
+    assert.equal(path.dirname(root), await fs.realpath(os.tmpdir()));
+    assert.ok(path.basename(root).startsWith("mc-force-stop-real-"));
+    await fs.rm(root, { recursive: true, force: true });
+    if (terminationError) throw terminationError;
+  });
+  assert.equal((await power("start")).status, 200);
+  await eventually(
+    async () => (await request("/api/server")).body.status === "running",
+  );
+  serverPid = Number(
+    await fs.readFile(path.join(serverDir, "server.pid"), "utf8"),
+  );
+  return {
+    request,
+    power,
+    serverPid,
+    launcher: () => child,
+    observations: () => observations,
+    async stopGracefully() {
+      assert.equal((await power("stop")).status, 200);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal((await request("/api/server")).body.status, "stopping");
+      assert.doesNotThrow(() => process.kill(serverPid, 0));
+    },
+    async forceStop() {
+      // A 503 means this attempt could not confirm the tree stopped (for
+      // example a process was still exiting during the check on a busy
+      // runner) and asks for another Force Stop. Retry as a user would, and
+      // record the panel's reason so a repeated failure shows its cause.
+      let forced;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        forced = await power("force-stop", { confirmed: true });
+        if (forced.status !== 503) break;
+        t.diagnostic(
+          `Force Stop attempt ${attempt} returned 503:\n${await panelLog()}`,
+        );
+      }
+      const log = await panelLog();
+      assert.equal(forced.status, 200, `${JSON.stringify(forced)}\n${log}`);
+      assert.equal(forced.body.status, "offline");
+      // The panel recorded the launcher while it was alive, so its identity is
+      // never in doubt, even when Windows and Node clocks disagree.
+      assert.doesNotMatch(log, /before its process tree could be identified/);
+      assert.throws(() => process.kill(serverPid, 0), { code: "ESRCH" });
+      serverStopped = true;
+      assert.doesNotThrow(() => process.kill(unrelated.pid, 0));
+    },
+  };
+}
+
+test(
+  "real Windows Force Stop ends a hung saving batch tree and leaves unrelated processes running",
+  { skip: process.platform !== "win32", timeout: 90000 },
+  async (t) => {
+    const server = await startHungBatchServer(t);
+    await server.stopGracefully();
+    await server.forceStop();
+  },
+);
+
+test(
+  "real Windows Force Stop ends the server process after its batch launcher exits first",
+  { skip: process.platform !== "win32", timeout: 90000 },
+  async (t) => {
+    const server = await startHungBatchServer(t);
+    // The panel records the tree at start and once the server is running.
+    await until(() => server.observations() >= 2);
+    await server.stopGracefully();
+    // The launcher exits while its server process is still saving: end only
+    // cmd.exe, as closing it in Task Manager would. The server process keeps
+    // the launcher's output pipes open, so the panel sees exit but not close.
+    const launcher = server.launcher();
+    const exited = once(launcher, "exit");
+    launcher.kill();
+    await exited;
+    assert.doesNotThrow(() => process.kill(server.serverPid, 0));
+    assert.equal((await server.request("/api/server")).body.status, "stopping");
+    await server.forceStop();
   },
 );

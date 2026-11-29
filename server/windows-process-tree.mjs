@@ -3,6 +3,13 @@ import path from "node:path";
 
 const DOTNET_EPOCH_MICROSECONDS = 62135596800000000n;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+// Windows stamps process creation times with the kernel clock. Date.now() in
+// Node follows its own copy of the system clock, resynchronized once a minute,
+// so the two can disagree by milliseconds, and by more after a clock
+// correction. Allow for that when a creation time is compared with a
+// Date.now() reading in a way that could otherwise reject a real server
+// process or ignore one of its children.
+const CLOCK_ALLOWANCE_MICROSECONDS = 250_000n;
 const micros = (milliseconds) =>
   BigInt(Math.floor(milliseconds)) * 1000n + DOTNET_EPOCH_MICROSECONDS;
 
@@ -165,6 +172,9 @@ foreach ($identity in @(${identities})) {
  * Providers are injectable for tests; snapshots contain {pid, parentPid,
  * createdAt}, where createdAt is a decimal string of UTC .NET DateTime ticks.
  * Termination uses identity-checked handles instead of PID-based taskkill.
+ * observe() records the tree without stopping anything. A process seen while
+ * its parent was alive stays owned, so Force Stop can still end a server
+ * process after its launcher has exited.
  */
 export function createWindowsProcessTree(
   child,
@@ -195,8 +205,23 @@ export function createWindowsProcessTree(
   } = {},
 ) {
   const createdAt = now();
-  const rootFloor = micros(Number.isFinite(startedAt) ? startedAt : createdAt);
-  const rootCeiling = micros(createdAt + 1);
+  const spawnFloor = micros(Number.isFinite(startedAt) ? startedAt : createdAt);
+  const spawnCeiling = micros(createdAt + 1);
+  // Node holds the child's process handle until it reports exit, and Windows
+  // never reuses the PID of a process with an open handle. A snapshot answered
+  // before exit therefore shows the original root, so its creation time only
+  // needs to be plausible for this spawn.
+  const liveRoot = {
+    floor: spawnFloor - CLOCK_ALLOWANCE_MICROSECONDS,
+    ceiling: spawnCeiling + CLOCK_ALLOWANCE_MICROSECONDS,
+  };
+  // A snapshot answered after exit may show a recycled PID. A recycled process
+  // is created after exit, so only a root born no later than spawn() returned
+  // can be the original (an earlier creation time cannot be a replacement).
+  const exitedRoot = {
+    floor: spawnFloor - CLOCK_ALLOWANCE_MICROSECONDS,
+    ceiling: spawnCeiling,
+  };
   const owned = new Map();
   const ambiguous = new Map();
   let rootCaptured = false;
@@ -210,22 +235,26 @@ export function createWindowsProcessTree(
   child.once?.("exit", onExit);
   const key = (row) => `${row.pid}:${row.birth}`;
 
-  function discover(rows, observedAt, rootWasAlive) {
+  function discover(rows, observedAt, rootWindow) {
     const current = new Map(rows.map((row) => [row.pid, row]));
     const root = current.get(child.pid);
-    // A snapshot initiated while the original child was alive can still return
-    // its original row after Node delivers exit. Never establish ownership from
-    // a query initiated after exit, or outside the bounded spawn-time interval.
+    // Never establish ownership from a query started after exit, or from a
+    // creation time outside the interval allowed for that query.
     if (
       !rootCaptured &&
-      rootWasAlive &&
+      rootWindow &&
       root &&
-      root.birth >= rootFloor &&
-      root.birth < rootCeiling
+      root.birth >= rootWindow.floor &&
+      root.birth < rootWindow.ceiling
     ) {
       owned.set(key(root), { ...root, until: null, lastSeen: observedAt });
       rootCaptured = true;
     }
+    // exitedAt is a Date.now() reading. Children stamped up to the clock
+    // allowance after it are still considered (and ambiguous unless already
+    // owned), rather than dismissed as children of a recycled PID.
+    const rootUntil =
+      exitedAt === null ? null : exitedAt + CLOCK_ALLOWANCE_MICROSECONDS;
     const parents = [...owned.values(), ...ambiguous.values()];
     for (const parent of parents) {
       const replacement = current.get(parent.pid);
@@ -242,13 +271,13 @@ export function createWindowsProcessTree(
             : parent.until < replacement.birth
               ? parent.until
               : replacement.birth;
-      if (parent.pid === child.pid && exitedAt !== null)
+      if (parent.pid === child.pid && rootUntil !== null)
         parent.until =
           parent.until === null
-            ? exitedAt
-            : parent.until < exitedAt
+            ? rootUntil
+            : parent.until < rootUntil
               ? parent.until
-              : exitedAt;
+              : rootUntil;
     }
     // Expand through both live and remembered parents. A remembered intermediate
     // wrapper can exit while its descendants remain alive for the next retry.
@@ -297,53 +326,95 @@ export function createWindowsProcessTree(
     };
   }
 
+  async function inspect() {
+    const observedAt = micros(now());
+    const queriedBeforeExit = exitedAt === null;
+    const rows = validateSnapshot(await readSnapshot());
+    // exitedAt is checked again once the answer has arrived: a snapshot that
+    // was started before exit may have been taken after it.
+    return discover(
+      rows,
+      observedAt,
+      exitedAt === null ? liveRoot : queriedBeforeExit ? exitedRoot : null,
+    );
+  }
+
+  // One inspection at a time keeps remembered identities consistent and never
+  // runs overlapping PowerShell helpers.
+  let queue = Promise.resolve();
+  const exclusive = (work) => {
+    const result = queue.then(work);
+    queue = result.then(
+      () => {},
+      () => {},
+    );
+    return result;
+  };
+  let queuedObservation;
+  let disposed = false;
+  const hasIdentity = () => Number.isSafeInteger(child.pid) && child.pid > 4;
+
   return {
     async terminate() {
-      if (!Number.isSafeInteger(child.pid) || child.pid <= 4)
+      if (!hasIdentity())
         throw new Error(
           "The server process identity is unavailable. Try Force Stop again.",
         );
-      const inspect = async () => {
-        const observedAt = micros(now());
-        const rootWasAlive = exitedAt === null;
-        return discover(
-          validateSnapshot(await readSnapshot()),
-          observedAt,
-          rootWasAlive,
-        );
-      };
-      const before = await inspect();
-      let killError;
-      if (before.owned.length) {
-        try {
-          // Children first; the subsequent full snapshot detects any additional
-          // descendants created before their parent finishes terminating.
-          await killProcesses(
-            before.owned.sort((a, b) =>
-              a.birth > b.birth ? -1 : a.birth < b.birth ? 1 : b.pid - a.pid,
-            ),
-          );
-        } catch (error) {
-          killError = error;
+      return exclusive(async () => {
+        const before = await inspect();
+        let killError;
+        if (before.owned.length) {
+          try {
+            // Children first; the subsequent full snapshot detects any
+            // additional descendants created before their parent finishes
+            // terminating.
+            await killProcesses(
+              before.owned.sort((a, b) =>
+                a.birth > b.birth ? -1 : a.birth < b.birth ? 1 : b.pid - a.pid,
+              ),
+            );
+          } catch (error) {
+            killError = error;
+          }
         }
-      }
-      const survivors = await inspect();
-      if (!rootCaptured)
-        throw new Error(
-          "The server exited before its process tree could be identified. Windows cannot yet confirm that all server processes stopped. Try Force Stop again or check the server processes.",
-        );
-      if (survivors.ambiguous.length)
-        throw new Error(
-          `Some server child processes could not be safely identified (PID ${survivors.ambiguous.map((row) => row.pid).join(", ")}). Try Force Stop again or check the server processes.`,
-        );
-      if (survivors.owned.length)
-        throw new Error(
-          `Server processes are still stopping (PID ${survivors.owned.map((row) => row.pid).join(", ")}). Try Force Stop again.${killError ? ` ${killError.message}` : ""}`,
-        );
-      // A helper failure is harmless once a fresh, valid enumeration confirms
-      // that every owned identity is gone (including PID-reuse races).
+        const survivors = await inspect();
+        if (!rootCaptured)
+          throw new Error(
+            "The server exited before its process tree could be identified. Windows cannot yet confirm that all server processes stopped. Try Force Stop again or check the server processes.",
+          );
+        if (survivors.ambiguous.length)
+          throw new Error(
+            `Some server child processes could not be safely identified (PID ${survivors.ambiguous.map((row) => row.pid).join(", ")}). Try Force Stop again or check the server processes.`,
+          );
+        if (survivors.owned.length)
+          throw new Error(
+            `Server processes are still stopping (PID ${survivors.owned.map((row) => row.pid).join(", ")}). Try Force Stop again.${killError ? ` ${killError.message}` : ""}`,
+          );
+        // A helper failure is harmless once a fresh, valid enumeration
+        // confirms that every owned identity is gone (including PID-reuse
+        // races).
+      });
+    },
+    /**
+     * Records the current tree without stopping anything, so later Force Stop
+     * attempts still recognize processes whose launcher has exited. Calls made
+     * while an observation is waiting to start share it. Never rejects; a
+     * failed observation leaves the remembered tree unchanged.
+     */
+    observe() {
+      if (disposed || !hasIdentity()) return Promise.resolve();
+      queuedObservation ??= exclusive(() => {
+        // Once this snapshot starts, later calls need a newer one.
+        queuedObservation = undefined;
+        return inspect();
+      }).then(
+        () => {},
+        () => {},
+      );
+      return queuedObservation;
     },
     dispose() {
+      disposed = true;
       child.removeListener?.("exit", onExit);
     },
   };
