@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
+import { EXACT, unchangedFile } from "../server/file-identity.mjs";
 
 const defaultProjectDir = fileURLToPath(new URL("../", import.meta.url));
 
@@ -67,10 +68,10 @@ export async function verifyUpdateArtifacts({
     fail("the manifest SHA-512 values are missing, invalid, or inconsistent.");
 
   const installerPath = path.join(releaseDir, filename);
-  const before = await fs.lstat(installerPath);
+  const before = await fs.lstat(installerPath, EXACT);
   if (!before.isFile() || before.isSymbolicLink())
     fail("the Setup installer must be a regular file.");
-  if (before.size !== entry.size)
+  if (Number(before.size) !== entry.size)
     fail("the Setup installer size does not match dev.yml.");
   const hash = createHash("sha512");
   let size = 0;
@@ -79,13 +80,8 @@ export async function verifyUpdateArtifacts({
     hash.update(chunk);
   }
   const sha512 = hash.digest("base64");
-  const after = await fs.lstat(installerPath);
-  if (
-    size !== entry.size ||
-    before.size !== after.size ||
-    before.mtimeMs !== after.mtimeMs ||
-    before.ino !== after.ino
-  )
+  const after = await fs.lstat(installerPath, EXACT);
+  if (size !== entry.size || !unchangedFile(after, before))
     fail("the Setup installer changed during verification.");
   if (sha512 !== entry.sha512)
     fail("the Setup installer SHA-512 does not match dev.yml.");

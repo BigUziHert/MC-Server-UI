@@ -3,16 +3,16 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { ZipFile } from "yazl";
+import { EXACT, sameFile } from "./file-identity.mjs";
 
 const failure = (status, message) =>
   Object.assign(new Error(message), { status });
 const canonical = (value) =>
   process.platform === "win32" ? value.toLowerCase() : value;
-const sameFile = (a, b) =>
-  a.dev === b.dev && a.ino === b.ino && a.birthtimeNs === b.birthtimeNs;
 // Windows file IDs can exceed Number's exact range, and replacing a filename
-// can retain its creation time through NTFS tunneling. Keep identities exact.
-const identityStat = (target) => fs.lstat(target, { bigint: true });
+// can retain its creation time through NTFS tunneling. Keep identities exact
+// (file-identity.mjs).
+const identityStat = (target) => fs.lstat(target, EXACT);
 const inside = (parent, child) => {
   const relative = path.relative(parent, child);
   return (
@@ -198,7 +198,7 @@ export async function streamFileArchive(plan, destination, { signal } = {}) {
                 target,
                 constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
               );
-              const opened = await handle.stat({ bigint: true });
+              const opened = await handle.stat(EXACT);
               await plan.checked(target, opened);
               if (
                 !opened.isFile() ||

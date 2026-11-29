@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { EXACT, identityRecord, matchesRecord } from "./file-identity.mjs";
 
 const active = new Set();
 export function claimBackupJournal(location) {
@@ -8,20 +9,18 @@ export function claimBackupJournal(location) {
   return () => active.delete(location);
 }
 
-export const fileIdentity = ({ dev, ino, birthtimeMs }) => ({
-  dev,
-  ino,
-  birthtimeMs,
-});
+// Journals persist the exact identity of an exact (bigint) stat as decimal
+// strings. `stat` must be exact; `expected` may be an exact stat, a persisted
+// identity, or one written by an earlier version with Number values, which
+// still matches as it did then.
+export const fileIdentity = identityRecord;
 export const sameIdentity = (stat, expected) =>
   !!stat &&
   !!expected &&
   !stat.isSymbolicLink() &&
-  stat.dev === expected.dev &&
-  stat.ino === expected.ino &&
-  stat.birthtimeMs === expected.birthtimeMs;
+  matchesRecord(stat, expected);
 export const optionalStat = (target) =>
-  fs.lstat(target).catch((cause) => {
+  fs.lstat(target, EXACT).catch((cause) => {
     if (cause.code === "ENOENT") return null;
     throw cause;
   });

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { EXACT, sameFile } from "./file-identity.mjs";
 
 export const curseforgeDownloadHosts = [
   "edge.forgecdn.net",
@@ -257,7 +258,7 @@ export async function downloadVerified(
     try {
       parentIdentity = await fs.realpath(path.dirname(target));
       handle = await fs.open(target, "wx");
-      owned = await handle.stat();
+      owned = await handle.stat(EXACT);
     } catch (cause) {
       await response.body?.cancel().catch(() => {});
       throw cause;
@@ -300,14 +301,13 @@ export async function downloadVerified(
     if (owned && !complete) {
       // Remove only the file this attempt created, after closing its handle.
       // EEXIST and externally replaced stages never authorize deleting a path.
+      // Identities are exact (file-identity.mjs).
       try {
-        const current = await fs.lstat(target);
+        const current = await fs.lstat(target, EXACT);
         if (
           current.isFile() &&
           !current.isSymbolicLink() &&
-          current.ino === owned.ino &&
-          current.dev === owned.dev &&
-          current.birthtimeMs === owned.birthtimeMs &&
+          sameFile(current, owned) &&
           (await fs.realpath(path.dirname(target))) === parentIdentity
         )
           await fs.unlink(target);

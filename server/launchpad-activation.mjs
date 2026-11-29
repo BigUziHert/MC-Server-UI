@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { EXACT, dateOf, sameFile, unchangedFile } from "./file-identity.mjs";
 import { launchpadError as error } from "./launchpad-network.mjs";
 import {
   assertContentChangeStatus,
@@ -11,9 +12,10 @@ import {
 // A disabled JAR keeps its bytes and metadata beside its enabled filename.
 // Hard links provide an exclusive destination on Windows and Unix, unlike
 // rename(), which can overwrite a concurrently-created destination on Unix.
+// Every identity check uses exact stats: the rollback below deletes a link only
+// while it is still this mod's file, never a same-named replacement.
 export function createModActivation(ctx) {
   let operation = null;
-  const sameFile = (a, b) => a.ino === b.ino && a.dev === b.dev;
   const change = async (input) => {
     input = { ...input, type: input?.type ?? "mod" };
     const target = contentTarget(input);
@@ -40,7 +42,7 @@ export function createModActivation(ctx) {
         )
           throw error(400, "Choose a server with a supported mod loader.");
         const source = await ctx.safePath(ctx.serverDir, input.path);
-        const before = await fs.lstat(source).catch((cause) => {
+        const before = await fs.lstat(source, EXACT).catch((cause) => {
           if (cause.code === "ENOENT")
             throw error(
               404,
@@ -65,7 +67,7 @@ export function createModActivation(ctx) {
             ok: true,
             path: relative,
             active: input.active,
-            modifiedAt: before.mtime.toISOString(),
+            modifiedAt: dateOf(before.mtimeNs).toISOString(),
             addedAt,
           };
         const target = await ctx.safePath(ctx.serverDir, relative);
@@ -84,15 +86,10 @@ export function createModActivation(ctx) {
             throw cause;
           }
           const [sourceNow, targetNow] = await Promise.all([
-            fs.lstat(source),
-            fs.lstat(target),
+            fs.lstat(source, EXACT),
+            fs.lstat(target, EXACT),
           ]);
-          if (
-            !sameFile(before, sourceNow) ||
-            !sameFile(before, targetNow) ||
-            sourceNow.size !== before.size ||
-            sourceNow.mtimeMs !== before.mtimeMs
-          )
+          if (!unchangedFile(sourceNow, before) || !sameFile(targetNow, before))
             throw error(
               409,
               "The mod changed while its active state was being saved. Refresh and try again.",
@@ -104,17 +101,17 @@ export function createModActivation(ctx) {
             ok: true,
             path: relative,
             active: input.active,
-            modifiedAt: sourceNow.mtime.toISOString(),
+            modifiedAt: dateOf(sourceNow.mtimeNs).toISOString(),
             addedAt,
           };
         } catch (cause) {
           if (linked) {
             try {
-              const remaining = await fs.lstat(target);
-              if (!sameFile(before, remaining))
+              const remaining = await fs.lstat(target, EXACT);
+              if (!sameFile(remaining, before))
                 throw new Error("Destination changed");
               if (unlinked) await fs.link(target, source);
-              else if (!sameFile(before, await fs.lstat(source)))
+              else if (!sameFile(await fs.lstat(source, EXACT), before))
                 throw new Error("Source changed");
               await fs.unlink(target);
             } catch {

@@ -5,6 +5,7 @@ import { pipeline } from "node:stream/promises";
 import { once } from "node:events";
 import { createGzip } from "node:zlib";
 import { Header, Pax } from "tar";
+import { EXACT, dateOf, sameFile } from "./file-identity.mjs";
 
 const chunkSize = 256 * 1024;
 const call = (method, ...args) =>
@@ -21,8 +22,6 @@ const cancelled = () =>
 const checkSignal = (signal) => {
   if (signal?.aborted) throw signal.reason ?? cancelled();
 };
-const sameFile = (a, b) =>
-  a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
 const changed = (filename) =>
   Object.assign(
     new Error(`The server file changed during backup: ${filename}. Try again.`),
@@ -31,17 +30,19 @@ const changed = (filename) =>
 const canonical = (filename) =>
   process.platform === "win32" ? filename.toLowerCase() : filename;
 
+// Stats are exact (bigint). Headers get the Number values and Dates that
+// Number stats would have given.
 function* headers(relative, stat) {
   const directory = stat.isDirectory();
   const name = `./${relative.split(path.sep).join("/")}${directory && relative ? "/" : ""}`;
-  let mode = ((stat.mode & 0o7777) | 0o600) & ~0o22;
+  let mode = ((Number(stat.mode) & 0o7777) | 0o600) & ~0o22;
   if (directory) mode |= (mode & 0o444) >> 2;
   const values = {
     path: name,
     type: directory ? "Directory" : "File",
     mode,
-    size: directory ? 0 : stat.size,
-    mtime: directory ? undefined : stat.mtime,
+    size: directory ? 0 : Number(stat.size),
+    mtime: directory ? undefined : dateOf(stat.mtimeNs),
   };
   const header = new Header(values);
   if (header.encode()) yield new Pax(values).encode();
@@ -77,16 +78,17 @@ export async function createBackupArchive(
     checkSignal(signal);
     report(true);
     root = await io.realpath(serverDir);
-    const rootStat = await io.lstat(serverDir);
+    // Exact stats: Number IDs can round together on Windows (file-identity.mjs).
+    const rootStat = await io.lstat(serverDir, EXACT);
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory())
       throw changed(serverDir);
     const entries = [];
     const checked = async (relative, previous) => {
       const filename = path.join(root, relative);
-      const stat = await io.lstat(filename);
+      const stat = await io.lstat(filename, EXACT);
       if (
         stat.isSymbolicLink() ||
-        (previous && !sameFile(previous, stat)) ||
+        (previous && !sameFile(stat, previous)) ||
         canonical(await io.realpath(filename)) !== canonical(filename)
       )
         throw changed(filename);
@@ -106,7 +108,7 @@ export async function createBackupArchive(
       entries.push({ relative, stat });
       progress.currentFile = relative || null;
       if (stat.isFile()) {
-        progress.totalBytes += stat.size;
+        progress.totalBytes += Number(stat.size);
         progress.totalFiles++;
       }
       report();
@@ -114,7 +116,7 @@ export async function createBackupArchive(
         for (const name of await io.readdir(filename)) {
           checkSignal(signal);
           const child = path.join(relative, name);
-          await scan(child, await io.lstat(path.join(root, child)));
+          await scan(child, await io.lstat(path.join(root, child), EXACT));
         }
     };
     await scan("", rootStat);
@@ -145,20 +147,21 @@ export async function createBackupArchive(
               filename,
               fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0),
             );
-            const opened = await call("fstat", fd);
+            const opened = await call("fstat", fd, EXACT);
             await checked(relative, opened);
-            if (!opened.isFile() || !sameFile(stat, opened))
+            if (!opened.isFile() || !sameFile(opened, stat))
               throw changed(filename);
-            progress.totalBytes += opened.size - scanned.size;
+            const size = Number(opened.size);
+            progress.totalBytes += size - Number(scanned.size);
             progress.currentFile = relative.split(path.sep).join("/");
             report();
             yield* headers(relative, opened);
             let position = 0;
-            while (position < opened.size) {
+            while (position < size) {
               checkSignal(pipelineSignal);
               checkSignal(signal);
               const buffer = Buffer.allocUnsafe(
-                Math.min(chunkSize, opened.size - position),
+                Math.min(chunkSize, size - position),
               );
               const bytes = await call(
                 "read",
@@ -176,10 +179,9 @@ export async function createBackupArchive(
               checkSignal(signal);
               yield buffer.subarray(0, bytes);
             }
-            if ((await call("fstat", fd)).size !== opened.size)
+            if ((await call("fstat", fd, EXACT)).size !== opened.size)
               throw changed(filename);
-            if (opened.size % 512)
-              yield Buffer.alloc(512 - (opened.size % 512));
+            if (size % 512) yield Buffer.alloc(512 - (size % 512));
           } catch (cause) {
             if (cause && typeof cause === "object") cause.path ??= filename;
             throw cause;
@@ -200,7 +202,7 @@ export async function createBackupArchive(
     output = createWriteStream(destination, { flags: "wx" });
     if (onOutputReady) {
       await once(output, "open");
-      await onOutputReady(await call("fstat", output.fd));
+      await onOutputReady(await call("fstat", output.fd, EXACT));
     }
     timer = setInterval(report, 100);
     timer.unref();

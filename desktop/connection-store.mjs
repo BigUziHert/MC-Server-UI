@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { normalizePanelConnectionUrl } from "../shared/panel-connection.mjs";
+import { EXACT, sameFile } from "../server/file-identity.mjs";
 
 const filename = "desktop-connections.json";
 const maximumPanels = 50;
@@ -135,7 +136,7 @@ export function createConnectionStore({ dataDir } = {}) {
       }
       if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafePath();
     }
-    return fs.stat(directory);
+    return fs.stat(directory, EXACT);
   }
 
   async function checkedFile(target) {
@@ -148,9 +149,10 @@ export function createConnectionStore({ dataDir } = {}) {
     return target;
   }
 
+  // Exact identities (server/file-identity.mjs): Windows Number IDs can round
+  // to the same value for another folder.
   function sameDirectory(first, second) {
-    if (first.dev !== second.dev || first.ino !== second.ino)
-      throw unsafePath();
+    if (!sameFile(second, first)) throw unsafePath();
   }
 
   return {

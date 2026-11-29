@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { inspectInstallationDirectory } from "./installation-directory.mjs";
+import { EXACT } from "./file-identity.mjs";
 import {
   fileIdentity,
   sameIdentity,
@@ -27,8 +28,9 @@ async function digest(target) {
     await handle.close();
   }
 }
+// Identities are exact (file-identity.mjs); stats here are bigint stats.
 async function checkedDirectory(directory, identity) {
-  const stat = await fs.lstat(directory);
+  const stat = await fs.lstat(directory, EXACT);
   if (
     !stat.isDirectory() ||
     stat.isSymbolicLink() ||
@@ -146,7 +148,7 @@ export async function createBackupLocation({
       if (item.cleaned) continue;
       const target = path.join(pending.destination, item.name);
       const original = path.join(pending.source, item.name);
-      const sourceStat = await fs.lstat(original).catch((cause) => {
+      const sourceStat = await fs.lstat(original, EXACT).catch((cause) => {
         if (cause.code === "ENOENT") return null;
         throw cause;
       });
@@ -155,7 +157,7 @@ export async function createBackupLocation({
         await persist();
         continue;
       }
-      const targetStat = await fs.lstat(target);
+      const targetStat = await fs.lstat(target, EXACT);
       if (
         !targetStat.isFile() ||
         !sameIdentity(targetStat, item.output) ||
@@ -175,15 +177,15 @@ export async function createBackupLocation({
           "An original backup changed. Both copies have been retained.",
         );
       await assertTransactionRoots(pending);
-      const latestSource = await fs.lstat(original);
-      const latestTarget = await fs.lstat(target);
+      const latestSource = await fs.lstat(original, EXACT);
+      const latestTarget = await fs.lstat(target, EXACT);
       if (
         !sameIdentity(latestSource, sourceStat) ||
         latestSource.size !== sourceStat.size ||
-        latestSource.mtimeMs !== sourceStat.mtimeMs ||
+        latestSource.mtimeNs !== sourceStat.mtimeNs ||
         !sameIdentity(latestTarget, targetStat) ||
         latestTarget.size !== targetStat.size ||
-        latestTarget.mtimeMs !== targetStat.mtimeMs
+        latestTarget.mtimeNs !== targetStat.mtimeNs
       )
         throw fail(
           409,
@@ -202,13 +204,13 @@ export async function createBackupLocation({
     for (const item of pending.files) {
       if (!item.output) continue;
       const target = path.join(pending.destination, item.name);
-      const stat = await fs.lstat(target).catch((cause) => {
+      const stat = await fs.lstat(target, EXACT).catch((cause) => {
         if (cause.code === "ENOENT") return null;
         throw cause;
       });
       if (!stat) continue;
       const original = path.join(pending.source, item.name);
-      const sourceStat = await fs.lstat(original).catch((cause) => {
+      const sourceStat = await fs.lstat(original, EXACT).catch((cause) => {
         if (cause.code === "ENOENT") return null;
         throw cause;
       });
@@ -216,22 +218,22 @@ export async function createBackupLocation({
         stat.isFile() &&
         sameIdentity(stat, item.output) &&
         item.hash &&
-        stat.size === item.size &&
+        Number(stat.size) === item.size &&
         (await digest(target)) === item.hash &&
         sourceStat?.isFile() &&
         sameIdentity(sourceStat, item.source) &&
         (await digest(original)) === item.hash
       ) {
         await assertTransactionRoots(pending);
-        const latest = await fs.lstat(target);
-        const latestSource = await fs.lstat(original);
+        const latest = await fs.lstat(target, EXACT);
+        const latestSource = await fs.lstat(original, EXACT);
         if (
           !sameIdentity(latest, stat) ||
           latest.size !== stat.size ||
-          latest.mtimeMs !== stat.mtimeMs ||
+          latest.mtimeNs !== stat.mtimeNs ||
           !sameIdentity(latestSource, sourceStat) ||
           latestSource.size !== sourceStat.size ||
-          latestSource.mtimeMs !== sourceStat.mtimeMs
+          latestSource.mtimeNs !== sourceStat.mtimeNs
         ) {
           ambiguous = true;
           continue;
@@ -271,6 +273,24 @@ export async function createBackupLocation({
     }
     await persist();
   }
+  // Records from earlier versions hold Number identities. They still match as
+  // they did then; once this folder matches, keep its exact identity instead.
+  // A record that cannot be rewritten now is upgraded on a later start.
+  if (typeof record.identity?.ino === "number" && !record.pending) {
+    try {
+      const stat = await fs.lstat(record.directory, EXACT);
+      if (
+        stat.isDirectory() &&
+        sameIdentity(stat, record.identity) &&
+        samePath(await fs.realpath(record.directory), record.directory)
+      ) {
+        record.identity = fileIdentity(stat);
+        await persist();
+      }
+    } catch {
+      // An unavailable folder keeps its earlier record.
+    }
+  }
   onDirectory(record.directory);
   const filesSnapshot = async () => {
     await assertAvailable();
@@ -283,16 +303,16 @@ export async function createBackupLocation({
           409,
           "The backup folder contains unfinished or unrecognized files. Resolve them before changing its location.",
         );
-      const stat = await fs.lstat(path.join(record.directory, name));
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)
+      const stat = await fs.lstat(path.join(record.directory, name), EXACT);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n)
         throw fail(
           409,
           "Backup archives must be ordinary files without links before moving them.",
         );
       files.push({
         name,
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
+        size: Number(stat.size),
+        mtimeNs: String(stat.mtimeNs),
         source: fileIdentity(stat),
       });
     }
@@ -421,10 +441,10 @@ export async function createBackupLocation({
         const input = await fs.open(original, "r");
         let output;
         try {
-          if (!sameIdentity(await input.stat(), item.source))
+          if (!sameIdentity(await input.stat(EXACT), item.source))
             throw fail(409, "A backup changed while preparing its move.");
           output = await fs.open(target, "wx", 0o600);
-          item.output = fileIdentity(await output.stat());
+          item.output = fileIdentity(await output.stat(EXACT));
           await persist();
           const hash = createHash("sha256");
           for await (const chunk of input.createReadStream({
@@ -445,14 +465,14 @@ export async function createBackupLocation({
           await output?.close();
         }
         update({ phase: "verifying" });
-        const sourceStat = await fs.lstat(original);
-        const outputStat = await fs.lstat(target);
+        const sourceStat = await fs.lstat(original, EXACT);
+        const outputStat = await fs.lstat(target, EXACT);
         if (
           !sameIdentity(sourceStat, item.source) ||
-          sourceStat.size !== item.size ||
-          sourceStat.mtimeMs !== item.mtimeMs ||
+          Number(sourceStat.size) !== item.size ||
+          String(sourceStat.mtimeNs) !== item.mtimeNs ||
           !sameIdentity(outputStat, item.output) ||
-          outputStat.size !== item.size ||
+          Number(outputStat.size) !== item.size ||
           (await digest(target)) !== item.hash
         )
           throw fail(

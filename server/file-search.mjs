@@ -1,11 +1,10 @@
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { EXACT, sameFile as identity } from "./file-identity.mjs";
 
 const failure = (status, message) =>
   Object.assign(new Error(message), { status });
-const identity = (a, b) =>
-  a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs;
 const missing = (cause) => ["ENOENT", "ENOTDIR"].includes(cause.code);
 
 // Bound metadata IO instead of serializing every stat or flooding the disk with
@@ -57,7 +56,8 @@ export async function listServerFiles({
 }) {
   signal?.throwIfAborted();
   const target = await safePath(root, relative);
-  const original = await io.lstat(target);
+  // Folder identities are exact (file-identity.mjs); entry metadata is not.
+  const original = await io.lstat(target, EXACT);
   if (!original.isDirectory() || original.isSymbolicLink())
     throw failure(400, "Choose an ordinary server folder to browse.");
   const items = await io.readdir(target, { withFileTypes: true });
@@ -68,7 +68,7 @@ export async function listServerFiles({
   // Metadata is published only after rechecking the parent and its ancestors.
   // This also catches a folder moved/replaced while its entries were read.
   const checked = await safePath(root, relative);
-  if (!identity(original, await io.lstat(checked)))
+  if (!identity(await io.lstat(checked, EXACT), original))
     throw failure(409, "A folder changed while loading. Refresh to try again.");
   signal?.throwIfAborted();
   entries.sort((a, b) =>
@@ -92,13 +92,13 @@ async function createScan(root, relative, needle, options) {
     pageDurationMs,
     batchSize,
   } = options;
-  const rootStat = await io.lstat(root);
+  const rootStat = await io.lstat(root, EXACT);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink())
     throw failure(400, "Choose an ordinary server folder to search.");
   const checkRoot = async (signal) => {
     signal?.throwIfAborted();
-    const current = await io.lstat(root);
-    if (current.isSymbolicLink() || !identity(rootStat, current))
+    const current = await io.lstat(root, EXACT);
+    if (current.isSymbolicLink() || !identity(current, rootStat))
       throw failure(
         409,
         "The server folder changed during search. Start the search again.",
@@ -145,7 +145,7 @@ async function createScan(root, relative, needle, options) {
           directory = directories.pop();
           try {
             const target = await checkedPath(directory, signal);
-            directoryStat = await io.lstat(target);
+            directoryStat = await io.lstat(target, EXACT);
             handle = await io.opendir(target, { bufferSize: 256 });
           } catch (cause) {
             if (missing(cause) || cause.status === 400) continue;
@@ -157,7 +157,7 @@ async function createScan(root, relative, needle, options) {
         // or replaced directory. Walking ancestors for every nonmatching file
         // made sparse searches cost many filesystem round trips per entry.
         const target = await checkedPath(directory, signal);
-        if (!identity(directoryStat, await io.lstat(target)))
+        if (!identity(await io.lstat(target, EXACT), directoryStat))
           throw failure(
             409,
             "A folder changed during search. Start the search again.",
@@ -193,7 +193,7 @@ async function createScan(root, relative, needle, options) {
           entryMetadata(io, target, directory, item, signal),
         );
         const checked = await checkedPath(directory, signal);
-        if (!identity(directoryStat, await io.lstat(checked)))
+        if (!identity(await io.lstat(checked, EXACT), directoryStat))
           throw failure(
             409,
             "A folder changed during search. Start the search again.",

@@ -33,6 +33,7 @@ files:
   - server/file-transfer.mjs
   - server/file-download.mjs
   - server/file-search.mjs
+  - server/file-identity.mjs
   - server/backup-archive.mjs
   - server/backup-location.mjs
   - server/backup-restore.mjs

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { parse as parseToml } from "smol-toml";
 import { inspectBundledDependencies } from "./launchpad-bundled.mjs";
+import { EXACT, unchangedFile } from "./file-identity.mjs";
 
 const configPaths = [
   "automodpack/server.conf",
@@ -259,7 +260,7 @@ async function readConfig(serverDir, safePath, relative, signal) {
   signal?.throwIfAborted();
   try {
     const file = await safePath(serverDir, relative);
-    const info = await fs.lstat(file);
+    const info = await fs.lstat(file, EXACT);
     if (!info.isFile() || info.isSymbolicLink() || info.size > maximum)
       unsupported();
     const handle = await fs.open(file, "r");
@@ -278,14 +279,11 @@ async function readConfig(serverDir, safePath, relative, signal) {
         bytesRead += read.bytesRead;
       }
       signal?.throwIfAborted();
-      const after = await handle.stat();
+      const after = await handle.stat(EXACT);
       if (
         bytesRead > maximum ||
-        bytesRead !== info.size ||
-        after.size !== info.size ||
-        after.mtimeMs !== info.mtimeMs ||
-        after.ino !== info.ino ||
-        after.dev !== info.dev
+        bytesRead !== Number(info.size) ||
+        !unchangedFile(after, info)
       )
         unsupported();
       const content = bytes.subarray(0, bytesRead);

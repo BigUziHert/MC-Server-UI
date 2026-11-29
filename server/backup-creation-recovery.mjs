@@ -55,7 +55,7 @@ export async function reconcileBackupCreations({
         if (
           !candidate.isFile() ||
           !sameIdentity(candidate, record.output) ||
-          candidate.size !== record.item.size ||
+          Number(candidate.size) !== record.item.size ||
           (published && pending)
         )
           throw new Error("The archive identity changed.");

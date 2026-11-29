@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
+import { EXACT, sameFile, unchangedFile } from "./file-identity.mjs";
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const samePath = (first, second) =>
@@ -139,9 +140,10 @@ export async function prepareInstallationDirectory(directory, options) {
 
 // Before registry publication, roll back only files this request created and
 // whose identity and contents still match. Never delete a user's changed file
-// or recursively remove their selected folder.
+// or recursively remove their selected folder. Identities are exact
+// (file-identity.mjs).
 export async function installationFileTransaction(directory) {
-  const original = await fs.stat(directory);
+  const original = await fs.stat(directory, EXACT);
   const written = [];
   return {
     async write(name, content) {
@@ -151,7 +153,7 @@ export async function installationFileTransaction(directory) {
         await handle.writeFile(content);
       } finally {
         try {
-          const stat = await handle.stat();
+          const stat = await handle.stat(EXACT);
           const bytes = await fs.readFile(target);
           if (bytes.equals(Buffer.from(content).subarray(0, bytes.length)))
             written.push({ target, stat, bytes });
@@ -165,22 +167,14 @@ export async function installationFileTransaction(directory) {
         requireEmpty: false,
         requireExisting: true,
       });
-      const currentDirectory = await fs.stat(directory);
-      if (
-        original.dev !== currentDirectory.dev ||
-        original.ino !== currentDirectory.ino
-      )
-        return;
+      if (!sameFile(await fs.stat(directory, EXACT), original)) return;
       for (const { target, stat, bytes } of written.reverse()) {
         try {
-          const current = await fs.lstat(target);
+          const current = await fs.lstat(target, EXACT);
           if (
             !current.isFile() ||
             current.isSymbolicLink() ||
-            current.dev !== stat.dev ||
-            current.ino !== stat.ino ||
-            current.size !== stat.size ||
-            current.mtimeMs !== stat.mtimeMs ||
+            !unchangedFile(current, stat) ||
             !(await fs.readFile(target)).equals(bytes)
           )
             continue;

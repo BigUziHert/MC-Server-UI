@@ -12,6 +12,7 @@ import {
   curseforgeDownloadHosts,
 } from "./launchpad-network.mjs";
 import { safeInstallPath } from "./launchpad-archives.mjs";
+import { EXACT, sameFile } from "./file-identity.mjs";
 import { normalizeAuthorLinks } from "../shared/launchpad-project.mjs";
 
 const FTB = "https://api.feed-the-beast.com/v1/modpacks/public/modpack";
@@ -376,7 +377,8 @@ export function createExtraProviders({
         500,
         "A private review folder is required to pin this download.",
       );
-    const stageStat = await fs.lstat(stage);
+    // Exact identity (file-identity.mjs) before creating or removing files here.
+    const stageStat = await fs.lstat(stage, EXACT);
     if (!stageStat.isDirectory() || stageStat.isSymbolicLink())
       throw error(
         409,
@@ -385,13 +387,11 @@ export function createExtraProviders({
     const directory = await fs.realpath(stage);
     const stagedPath = path.join(directory, `pinned-${randomUUID()}`);
     const unchangedStage = async () => {
-      const current = await fs.lstat(stage).catch(() => null);
+      const current = await fs.lstat(stage, EXACT).catch(() => null);
       return Boolean(
         current?.isDirectory() &&
         !current.isSymbolicLink() &&
-        current.ino === stageStat.ino &&
-        current.dev === stageStat.dev &&
-        current.birthtimeMs === stageStat.birthtimeMs &&
+        sameFile(current, stageStat) &&
         (await fs.realpath(stage)) === directory,
       );
     };

@@ -2,11 +2,19 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { inspectServerDirectory } from "./import.mjs";
+import { EXACT, identityKey } from "./file-identity.mjs";
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const identity = (stat) => [stat.dev, stat.ino, stat.birthtimeMs];
-const stamp = (stat) => [...identity(stat), stat.size, stat.mtimeMs, stat.mode];
+// Revisions use exact stats (file-identity.mjs), so a replaced folder or file
+// can never keep the revision that was reviewed.
+const identity = identityKey;
+const stamp = (stat) => [
+  identity(stat),
+  String(stat.size),
+  String(stat.mtimeNs),
+  Number(stat.mode),
+];
 const digest = (value) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -21,7 +29,7 @@ export function createPanelRecovery({ dataDir, registered = () => [] }) {
   const root = path.resolve(dataDir);
   let rootIdentity;
   async function regularDirectory(directory) {
-    const stat = await fs.lstat(directory);
+    const stat = await fs.lstat(directory, EXACT);
     if (
       !stat.isDirectory() ||
       stat.isSymbolicLink() ||
@@ -77,7 +85,10 @@ export function createPanelRecovery({ dataDir, registered = () => [] }) {
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       // Root file metadata catches startup/configuration changes without walking
       // or hashing world contents. lstat never follows entries that are links.
-      const stat = await fs.lstat(path.join(found.serverDir, entry.name));
+      const stat = await fs.lstat(
+        path.join(found.serverDir, entry.name),
+        EXACT,
+      );
       files.push([
         entry.name,
         stat.isDirectory() ? identity(stat) : stamp(stat),
@@ -85,7 +96,10 @@ export function createPanelRecovery({ dataDir, registered = () => [] }) {
     }
     let metadata = null;
     try {
-      const stat = await fs.lstat(path.join(found.directory, "panel.json"));
+      const stat = await fs.lstat(
+        path.join(found.directory, "panel.json"),
+        EXACT,
+      );
       if (!stat.isFile() || stat.isSymbolicLink())
         throw fail(
           409,

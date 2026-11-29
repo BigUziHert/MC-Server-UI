@@ -8,6 +8,11 @@ import { fileURLToPath } from "node:url";
 import { createFleet, createPanel } from "./index.mjs";
 import { createBackupArchive } from "./backup-archive.mjs";
 import { reconcileInterruptedRestores } from "./backup-restore.mjs";
+import {
+  CREATED_NS,
+  ORIGINAL_ID,
+  fileIdCollision,
+} from "./fixtures/file-id-collision.mjs";
 
 async function fixture(t) {
   const directory = await fs.realpath(
@@ -203,6 +208,126 @@ for (const boundary of [
     }
   });
 
+test("interrupted restore keeps the original files when another folder's ID rounds to the restored folder's Number ID", async (t) => {
+  // A "completed" verdict removes the original tree, so the active folder must
+  // be the restored folder itself, not one that only looks like it in Number
+  // stats with the same creation time.
+  const context = await fixture(t);
+  await crash("restore-after-first", context);
+  const workspace = path.join(
+    context.dataDir,
+    (await fs.readdir(context.dataDir)).find((name) =>
+      name.startsWith(".server-restore-"),
+    ),
+  );
+  const journal = path.join(workspace, "transaction.json");
+  const record = JSON.parse(await fs.readFile(journal, "utf8"));
+  record.staged =
+    typeof record.staged.ino === "number"
+      ? {
+          dev: record.staged.dev,
+          ino: Number(ORIGINAL_ID),
+          birthtimeMs: Number(CREATED_NS) / 1e6,
+        }
+      : {
+          dev: record.staged.dev,
+          ino: String(ORIGINAL_ID),
+          birthtimeNs: String(CREATED_NS),
+        };
+  await fs.writeFile(journal, JSON.stringify(record));
+  // The restored folder was moved away and another folder now holds the
+  // server's path.
+  await fs.rename(
+    path.join(workspace, "restored"),
+    path.join(context.directory, "moved-restore"),
+  );
+  await fs.mkdir(context.serverDir);
+  await fs.writeFile(path.join(context.serverDir, "external.txt"), "keep");
+  const collision = fileIdCollision();
+  collision.replacement(
+    (await fs.lstat(context.serverDir, { bigint: true })).ino,
+  );
+  t.mock.method(fs, "lstat", collision.wrap(fs.lstat));
+  await assert.rejects(
+    reconcileInterruptedRestores(context.serverDir),
+    /unexpected identity/,
+  );
+  t.mock.restoreAll();
+  assert.equal(
+    await fs.readFile(path.join(workspace, "previous", "world.dat"), "utf8"),
+    "current world",
+  );
+  assert.equal(
+    await fs.readFile(path.join(context.serverDir, "external.txt"), "utf8"),
+    "keep",
+  );
+});
+
+// What earlier versions wrote: Number values from a Number stat.
+const numberIdentity = async (target) => {
+  const stat = await fs.lstat(target);
+  return { dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs };
+};
+
+test("backup reconciliation still reads an output identity written with Number values", async (t) => {
+  const context = await fixture(t);
+  await crash("backup-partial", context);
+  const backupDir = path.join(context.dataDir, "backups");
+  const partial = (await fs.readdir(backupDir)).find((name) =>
+    name.endsWith(".tmp"),
+  );
+  const journal = path.join(
+    context.dataDir,
+    "backup-jobs",
+    `${partial.slice(0, -".tar.gz.tmp".length)}.json`,
+  );
+  const record = JSON.parse(await fs.readFile(journal, "utf8"));
+  record.output = await numberIdentity(path.join(backupDir, partial));
+  await fs.writeFile(journal, JSON.stringify(record));
+  const panel = await boot(context);
+  const overview = await panel.overview();
+  await panel.close();
+  assert.equal(overview.job.status, "failed");
+  assert.match(overview.job.error, /interrupted/);
+  assert.doesNotMatch(overview.job.error, /preserved/);
+  assert.deepEqual(await fs.readdir(backupDir), []);
+});
+
+for (const boundary of ["after-first", "after-second"])
+  test(`restore crash ${boundary}: startup still reads journal identities written with Number values`, async (t) => {
+    const context = await fixture(t);
+    await crash(`restore-${boundary}`, context);
+    const workspace = path.join(
+      context.dataDir,
+      (await fs.readdir(context.dataDir)).find((name) =>
+        name.startsWith(".server-restore-"),
+      ),
+    );
+    const journal = path.join(workspace, "transaction.json");
+    const record = JSON.parse(await fs.readFile(journal, "utf8"));
+    record.workspaceIdentity = await numberIdentity(workspace);
+    record.original = await numberIdentity(path.join(workspace, "previous"));
+    record.staged = await numberIdentity(
+      boundary === "after-first"
+        ? path.join(workspace, "restored")
+        : context.serverDir,
+    );
+    await fs.writeFile(journal, JSON.stringify(record));
+    const panel = await boot(context);
+    await panel.close();
+    assert.equal(
+      await fs.readFile(path.join(context.serverDir, "world.dat"), "utf8"),
+      boundary === "after-first" ? "current world" : "backup world",
+    );
+    assert.deepEqual(await reconcileInterruptedRestores(context.serverDir), []);
+    assert.equal(
+      (await fs.readdir(context.dataDir)).some((name) =>
+        name.startsWith(".server-restore-"),
+      ),
+      false,
+    );
+  });
+
 test("fleet startup recovers managed roots before creation and isolates ambiguous restores", async (t) => {
   const context = await fixture(t);
   let fleet = await boot(
@@ -317,6 +442,63 @@ test("backup reconciliation preserves an externally replaced partial output and 
     "externally replaced",
   );
   assert.ok((await fs.stat(path.join(backupDir, "foreign.tar.gz"))).size > 0);
+});
+
+// The journal recorded the partial output's ID. Model it as a Windows ID in
+// the journal's own format, so the test also runs against Number journals.
+async function modelJournalOutput(dataDir, partial) {
+  const journal = path.join(
+    dataDir,
+    "backup-jobs",
+    `${partial.slice(0, -".tar.gz.tmp".length)}.json`,
+  );
+  const record = JSON.parse(await fs.readFile(journal, "utf8"));
+  record.output =
+    typeof record.output.ino === "number"
+      ? {
+          dev: record.output.dev,
+          ino: Number(ORIGINAL_ID),
+          birthtimeMs: Number(CREATED_NS) / 1e6,
+        }
+      : {
+          dev: record.output.dev,
+          ino: String(ORIGINAL_ID),
+          birthtimeNs: String(CREATED_NS),
+        };
+  await fs.writeFile(journal, JSON.stringify(record));
+}
+
+test("backup reconciliation keeps a replacement whose file ID rounds to the partial output's Number ID with its creation time", async (t) => {
+  // Reconciliation deletes a partial archive only while it is still the
+  // journal's output. Windows Number IDs and creation times can make a
+  // same-named replacement look like it.
+  const context = await fixture(t);
+  await crash("backup-partial", context);
+  const backupDir = path.join(context.dataDir, "backups");
+  const partial = (await fs.readdir(backupDir)).find((name) =>
+    name.endsWith(".tmp"),
+  );
+  await modelJournalOutput(context.dataDir, partial);
+  await fs.rename(
+    path.join(backupDir, partial),
+    path.join(backupDir, "original-partial"),
+  );
+  await fs.writeFile(path.join(backupDir, partial), "replacement");
+  const collision = fileIdCollision();
+  collision.replacement(
+    (await fs.lstat(path.join(backupDir, partial), { bigint: true })).ino,
+  );
+  t.mock.method(fs, "lstat", collision.wrap(fs.lstat));
+  const panel = await boot(context);
+  const overview = await panel.overview();
+  await panel.close();
+  t.mock.restoreAll();
+  assert.equal(overview.job.status, "failed");
+  assert.match(overview.job.error, /preserved for recovery/);
+  assert.equal(
+    await fs.readFile(path.join(backupDir, partial), "utf8"),
+    "replacement",
+  );
 });
 
 test("a crash after output open but before recording its identity preserves and exposes unknown output", async (t) => {
