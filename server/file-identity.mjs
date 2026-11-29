@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 //
 // Windows file IDs are 64-bit. Node's default stats hold them in a Number,
 // which rounds above 2^53 (nodejs/node#12115): NTFS IDs carry the MFT
-// sequence number in their top 16 bits, and ReFS IDs are around 2^61, where
+// sequence number in their top 16 bits, and ReFS IDs are around 3.5e18, where
 // most neighbouring files share a Number. Creation times tick at about
 // 15.6 ms, and FAT and NTFS can give a file created under a just-removed name
 // that name's creation time (name tunneling). A same-named replacement could
@@ -28,17 +28,25 @@ export const dateOf = (ns) => new Date(Math.round(msOf(ns)));
 // Linux without statx (kernels before 4.11, older seccomp sandboxes, WSL 1)
 // and some BSDs report ctime as the birth time, so it changes on every write,
 // link or chmod. Every stat then shows equal birth and change times.
+const probeCandidates = () => [
+  "/proc/self",
+  tmpdir(),
+  process.execPath,
+  () => process.cwd(),
+  "/",
+];
 export function birthtimeTracksCtime({
   platform = process.platform,
   stat = (target) => lstatSync(target, EXACT),
-  candidates = ["/proc/self", tmpdir(), process.execPath, process.cwd(), "/"],
+  candidates = probeCandidates(),
 } = {}) {
   if (platform === "win32" || platform === "darwin") return false;
   let checked = 0;
   for (const candidate of candidates) {
     let value;
     try {
-      value = stat(candidate);
+      // A deleted working directory makes process.cwd() throw.
+      value = stat(typeof candidate === "function" ? candidate() : candidate);
     } catch {
       continue;
     }

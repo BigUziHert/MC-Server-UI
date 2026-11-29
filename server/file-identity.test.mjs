@@ -205,6 +205,20 @@ test("birth times that only mirror ctime are detected without writing files", ()
   assert.equal(detect("linux", mirrored, real), false);
   assert.equal(detect("linux", missing, missing), false);
   assert.equal(detect("openbsd", mirrored), true);
+  // A candidate that cannot be resolved, such as a deleted working directory.
+  assert.equal(
+    birthtimeTracksCtime({
+      platform: "linux",
+      stat: () => mirrored,
+      candidates: [
+        () => {
+          throw Object.assign(new Error("deleted"), { code: "ENOENT" });
+        },
+        "/kept",
+      ],
+    }),
+    true,
+  );
   assert.equal(detect("win32", mirrored), false);
   assert.equal(detect("darwin", mirrored), false);
   // The module's checks follow what this system reports.
