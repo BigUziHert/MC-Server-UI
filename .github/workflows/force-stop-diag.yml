@@ -1,4 +1,4 @@
-name: Force Stop diagnostics (temporary)
+name: Windows diagnostics (temporary)
 
 on:
   push:
@@ -45,30 +45,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm build
 
-      - name: Validate the final fix (3 full suites and 10 isolated real-test runs beside a clock monitor)
+      - name: File identity diagnostics (tunneling, ino precision, cut-rollback scenario)
         run: |
-          $monitor = Start-Process -FilePath node -ArgumentList 'diag/clock-monitor.mjs','900000' -NoNewWindow -PassThru -RedirectStandardOutput monitor.log
+          node diag/fs-identity-diag.mjs
           $failures = 0
-          for ($i = 1; $i -le 3; $i++) {
-            pnpm test *> "test-$i.log"
-            $code = $LASTEXITCODE
-            Write-Output "=== suite $i exit $code"
-            Select-String -Path "test-$i.log" -Pattern 'real Windows|^\s*✖|ℹ (tests|pass|fail|cancelled) ' | ForEach-Object { $_.Line }
-            if ($code -ne 0) {
-              $failures++
-              Select-String -Path "test-$i.log" -Pattern 'Error|503|\[Panel\]' | Select-Object -First 80 | ForEach-Object { $_.Line }
-            }
+          for ($i = 1; $i -le 20; $i++) {
+            node --test --test-reporter=spec --test-name-pattern="cut rollback|cut preserves a replacement" server/file-transfer.test.mjs *> "ft-$i.log"
+            if ($LASTEXITCODE -ne 0) { $failures++; Select-String -Path "ft-$i.log" -Pattern '✖|Error|Input|expected' | Select-Object -First 12 | ForEach-Object { $_.Line } }
           }
-          for ($i = 1; $i -le 10; $i++) {
-            node --test --test-timeout=90000 --test-reporter=spec --test-name-pattern="real Windows" server/force-stop.test.mjs server/windows-process-tree.test.mjs *> "real-$i.log"
-            $code = $LASTEXITCODE
-            Write-Output "=== isolated real tests $i exit $code"
-            Select-String -Path "real-$i.log" -Pattern '^(✔|✖) real Windows' | ForEach-Object { $_.Line }
-            if ($code -ne 0) { $failures++; Get-Content "real-$i.log" | Select-Object -Last 80 }
-          }
-          Stop-Process -Id $monitor.Id -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 1
-          Write-Output "=== clock monitor ('outside' counts launches the old exact spawn interval would have rejected)"
-          Get-Content monitor.log
-          Write-Output "=== failures $failures"
-          exit $failures
+          Write-Output "=== isolated cut tests failed $failures of 20"
