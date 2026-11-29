@@ -2,7 +2,7 @@ name: Windows desktop
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, claude/blissful-gauss-xx0e3s]
   workflow_dispatch:
 
 permissions:
