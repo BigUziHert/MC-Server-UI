@@ -766,8 +766,10 @@ export async function createRecycleBin({
     async adoptServerRoot(expected) {
       if (!expected)
         throw error(409, "A verified restored server folder is required.");
-      // Only an explicit successful restore can change the accepted root.
-      // Ordinary recycle/restore operations still reject external replacements.
+      // Only a backup restore can change the accepted root: the identity of
+      // the tree it promoted, or of the original tree it moved back, as each
+      // was verified right after its move. Ordinary recycle/restore
+      // operations still reject external replacements.
       await assertServerRoot(expected);
       originalRootStat = { ...expected };
     },

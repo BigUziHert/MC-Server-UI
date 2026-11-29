@@ -59,6 +59,35 @@ async function holdsMarker(directory, marker) {
     (await fs.readFile(file, "utf8")) === marker.token
   );
 }
+async function writeMarker(directory) {
+  const marker = {
+    name: `.mc-server-ui-restore-${randomUUID()}`,
+    token: randomBytes(32).toString("hex"),
+  };
+  const file = path.join(directory, marker.name);
+  try {
+    await fs.writeFile(file, marker.token, { flag: "wx", flush: true });
+  } catch (cause) {
+    await fs.rm(file, { force: true }).catch(() => {});
+    throw cause;
+  }
+  return marker;
+}
+// The exact identity of the folder now at `root`, if it is the one this
+// restore just moved there: the same file as `expected`, or, where moves
+// change folder IDs, a folder on its device holding `marker`.
+async function movedInto(root, expected, marker) {
+  const live = await fs.lstat(root, EXACT);
+  return live.isDirectory() &&
+    !live.isSymbolicLink() &&
+    canonical(await fs.realpath(root)) === canonical(root) &&
+    (sameFile(live, expected) ||
+      (!!marker &&
+        String(live.dev) === String(expected.dev) &&
+        (await holdsMarker(root, marker))))
+    ? fileIdentity(live)
+    : null;
+}
 const removeMarker = async (directory, marker) => {
   if (!markerName.test(marker?.name ?? "")) return;
   await fs.rm(path.join(directory, marker.name), {
@@ -168,8 +197,22 @@ export async function reconcileInterruptedRestores(serverDir) {
           canonical(await fs.realpath(root)) === canonical(root) &&
           String(live.dev) === String(record.staged?.dev) &&
           (await holdsMarker(root, record.marker))));
+    // A rollback on such volumes journals a marker before moving the original
+    // back, and the identity it had there afterwards.
+    const reinstated =
+      !!live &&
+      live.isDirectory() &&
+      !live.isSymbolicLink() &&
+      (sameIdentity(live, record.original) ||
+        sameIdentity(live, record.rolledBack) ||
+        (!!record.rollbackMarker &&
+          canonical(await fs.realpath(root)) === canonical(root) &&
+          String(live.dev) === String(record.original?.dev) &&
+          (await holdsMarker(root, record.rollbackMarker))));
     let detail;
-    if (sameIdentity(live, record.original) && !old) {
+    if (reinstated && !old) {
+      if (record.rollbackMarker)
+        await removeMarker(root, record.rollbackMarker);
       detail =
         "The interrupted restore did not replace the server; the original files remain active.";
     } else if (
@@ -411,14 +454,7 @@ export async function restoreBackupArchive(
     // launch settings are intentionally retained rather than silently restored.
     await validate?.(staged);
     if (!keepsIdentity) {
-      marker = {
-        name: `.mc-server-ui-restore-${randomUUID()}`,
-        token: randomBytes(32).toString("hex"),
-      };
-      await fs.writeFile(path.join(staged, marker.name), marker.token, {
-        flag: "wx",
-        flush: true,
-      });
+      marker = await writeMarker(staged);
       transaction.marker = marker;
     }
     const stagedRoot = fileIdentity(await fs.lstat(staged, EXACT));
@@ -447,6 +483,41 @@ export async function restoreBackupArchive(
     // Where moves change folder IDs, the original's new identity is the one
     // this rename just gave it inside the private workspace.
     let original = rootStat;
+    // Move the original tree back, then report the identity it has there.
+    // Where moves change folder IDs that is a new one, recognized by a marker
+    // written into the tree in the private workspace and journaled first, so
+    // an interruption can still be recognized too.
+    const rollBack = async (expected) => {
+      let rollbackMarker;
+      if (!keepsIdentity) {
+        try {
+          rollbackMarker = await writeMarker(previous);
+          transaction.rollbackMarker = rollbackMarker;
+          transaction.phase = "rolling-back";
+          await persistJournal(journal, transaction);
+        } catch {
+          // Without it the files still go back; only adoption is skipped.
+        }
+      }
+      await renameDirectory(previous, root, expected);
+      await syncDirectory(parent);
+      let serverRoot = null,
+        warning = "";
+      try {
+        serverRoot = await movedInto(root, rootStat, rollbackMarker);
+        if (rollbackMarker) {
+          if (serverRoot) {
+            transaction.rolledBack = serverRoot;
+            await persistJournal(journal, transaction);
+          }
+          await removeMarker(root, rollbackMarker);
+        }
+      } catch (cause) {
+        if (rollbackMarker)
+          warning = ` Delete ${path.join(root, rollbackMarker.name)} before starting the server. ${cause.message}`;
+      }
+      return { serverRoot, warning };
+    };
     try {
       if (!keepsIdentity) {
         const moved = await fs.lstat(previous, EXACT);
@@ -464,23 +535,13 @@ export async function restoreBackupArchive(
       await renameDirectory(staged, root, stagedRoot);
       await syncDirectory(parent);
       // Callers adopt only the tree this transaction promoted, as it is now.
-      const active = await fs.lstat(root, EXACT);
-      if (
-        !active.isDirectory() ||
-        active.isSymbolicLink() ||
-        canonical(await fs.realpath(root)) !== canonical(root) ||
-        !(
-          sameFile(active, stagedRoot) ||
-          (marker &&
-            String(active.dev) === stagedRoot.dev &&
-            (await holdsMarker(root, marker)))
-        )
-      )
+      restoredRoot = await movedInto(root, stagedRoot, marker);
+      if (!restoredRoot)
         throw failure(409, "The server folder changed during restore.");
-      restoredRoot = fileIdentity(active);
     } catch (cause) {
+      let reverted;
       try {
-        await renameDirectory(previous, root, original);
+        reverted = await rollBack(original);
       } catch (rollback) {
         preserveWorkspace = true;
         throw failure(
@@ -489,10 +550,14 @@ export async function restoreBackupArchive(
           cause,
         );
       }
-      throw failure(
-        409,
-        `Restore could not replace the server folder. Your original files were restored. Close applications using the server files and try again. ${cause.message}`,
-        cause,
+      // The caller may adopt the original tree's identity after its move back.
+      throw Object.assign(
+        failure(
+          409,
+          `Restore could not replace the server folder. Your original files were restored. Close applications using the server files and try again. ${cause.message}${reverted.warning}`,
+          cause,
+        ),
+        { serverRoot: reverted.serverRoot },
       );
     }
     restored = true;

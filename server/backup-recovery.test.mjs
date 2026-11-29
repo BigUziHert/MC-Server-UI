@@ -186,6 +186,52 @@ for (const boundary of [
     t.mock.restoreAll();
   });
 
+for (const moveBack of ["kept", "changed"])
+  test(`a restore interrupted right after rolling back where moving a folder changes its ID recovers the original (ID ${moveBack} by the move back)`, async (t) => {
+    const context = await fixture(t);
+    await crash("restore-after-rollback", context, {
+      MC_TEST_FAT_ROOT: context.directory,
+    });
+    const workspace = path.join(
+      context.dataDir,
+      (await fs.readdir(context.dataDir)).find((name) =>
+        name.startsWith(".server-restore-"),
+      ),
+    );
+    const journal = path.join(workspace, "transaction.json");
+    const record = JSON.parse(await fs.readFile(journal, "utf8"));
+    assert.equal(record.phase, "rolling-back");
+    assert.ok(record.rollbackMarker);
+    if (moveBack === "changed") {
+      // The original folder landed in another directory entry.
+      record.original = { ...record.original, ino: "12345" };
+      await fs.writeFile(journal, JSON.stringify(record));
+    }
+    t.mock.method(
+      fs,
+      "lstat",
+      fatFileIds({ root: context.directory }).wrap(fs.lstat),
+    );
+    assert.deepEqual(await reconcileInterruptedRestores(context.serverDir), [
+      "The interrupted restore did not replace the server; the original files remain active.",
+    ]);
+    t.mock.restoreAll();
+    assert.equal(
+      await fs.readFile(path.join(context.serverDir, "world.dat"), "utf8"),
+      "current world",
+    );
+    assert.deepEqual((await fs.readdir(context.serverDir)).sort(), [
+      "server.jar",
+      "world.dat",
+    ]);
+    assert.equal(
+      (await fs.readdir(context.dataDir)).some((name) =>
+        name.startsWith(".server-restore-"),
+      ),
+      false,
+    );
+  });
+
 test("an interrupted restore where moving a folder changes its ID never deletes an unverified original", async (t) => {
   // After the original's move was journaled, a different folder in its place
   // must not pass as it, even though the restored tree is active.

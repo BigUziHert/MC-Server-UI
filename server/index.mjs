@@ -4131,7 +4131,16 @@ export async function createPanel(options = {}) {
                   }
                 },
               },
-            );
+            ).catch(async (cause) => {
+              // A rolled-back restore moved the original tree out and back.
+              // Where that changes its folder ID (FAT32, exFAT), keep the
+              // Recycle Bin bound to it by the identity verified afterwards.
+              if (cause.serverRoot)
+                await recycleBin
+                  .adoptServerRoot(cause.serverRoot)
+                  .catch(() => {});
+              throw cause;
+            });
             const { restoredRoot, ...restored } = restoredResult;
             await recycleBin.adoptServerRoot(restoredRoot);
             invalidateDiskUsage();

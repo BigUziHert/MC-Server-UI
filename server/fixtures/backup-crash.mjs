@@ -29,12 +29,20 @@ fs.rename = async (source, target) => {
   if (mode === "restore-before-first" && source === serverDir) exit();
   if (mode === "restore-before-second" && path.basename(source) === "restored")
     exit();
+  // Fail the replacement without a Windows sharing retry, then die once the
+  // original tree has moved back.
+  if (mode === "restore-after-rollback" && path.basename(source) === "restored")
+    throw Object.assign(new Error("Injected replacement failure"), {
+      code: "EINVAL",
+    });
   if (mode === "backup-before-publish" && source.endsWith(".tar.gz.tmp"))
     exit();
   await rename(source, target);
   if (source.endsWith(".tar.gz.tmp")) published = true;
   if (mode === "restore-after-first" && source === serverDir) exit();
   if (mode === "restore-after-second" && path.basename(source) === "restored")
+    exit();
+  if (mode === "restore-after-rollback" && path.basename(source) === "previous")
     exit();
   if (mode === "backup-after-publish" && source.endsWith(".tar.gz.tmp")) exit();
 };

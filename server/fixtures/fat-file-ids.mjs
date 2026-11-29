@@ -11,7 +11,11 @@ import { createHash } from "node:crypto";
 // folder changes its ID and renaming it within its folder keeps it. The IDs
 // are the same in every process, so a crashed child and the restarted panel
 // agree on them.
-export function fatFileIds({ root, files = false }) {
+//
+// A folder moved back may also land in a different directory entry than the
+// one it left, e.g. when another entry took that slot. With `freshEntries`,
+// each move this process sees gives a new ID, even back into a folder.
+export function fatFileIds({ root, files = false, freshEntries = false }) {
   const base = path.resolve(root);
   const inside = (target) => {
     const relative = path.relative(base, path.resolve(String(target)));
@@ -22,14 +26,23 @@ export function fatFileIds({ root, files = false }) {
       !path.isAbsolute(relative)
     );
   };
-  const modeled = (ino, target) =>
-    (1n << 40n) +
-    BigInt(
-      `0x${createHash("sha256")
-        .update(`${ino}:${path.dirname(path.resolve(String(target)))}`)
-        .digest("hex")
-        .slice(0, 10)}`,
+  const entries = new Map();
+  const modeled = (ino, target) => {
+    const parent = path.dirname(path.resolve(String(target)));
+    let entry = entries.get(ino);
+    if (!entry || entry.parent !== parent)
+      entries.set(
+        ino,
+        (entry = { parent, generation: (entry?.generation ?? -1) + 1 }),
+      );
+    const key = freshEntries
+      ? `${ino}:${parent}:${entry.generation}`
+      : `${ino}:${parent}`;
+    return (
+      (1n << 40n) +
+      BigInt(`0x${createHash("sha256").update(key).digest("hex").slice(0, 10)}`)
     );
+  };
   return {
     // Wrap an lstat or stat function, forwarding its options.
     wrap:

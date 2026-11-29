@@ -1035,3 +1035,103 @@ for (const volume of ["keeps", "changes"])
       "current world",
     );
   });
+
+test("a failed restore where moving a folder back gives it a new ID (FAT32, exFAT) keeps the Recycle Bin working", async (t) => {
+  const { serverDir, directory, boot } = await fixture(t);
+  t.mock.method(
+    fs,
+    "lstat",
+    fatFileIds({ root: directory, freshEntries: true }).wrap(fs.lstat),
+  );
+  const panel = await boot();
+  await fs.writeFile(path.join(serverDir, "world.dat"), "saved world");
+  const backup = await panel.request("/api/backups", {
+    name: "FAT rollback",
+  });
+  assert.equal(backup.status, 201, JSON.stringify(backup));
+  await fs.writeFile(path.join(serverDir, "world.dat"), "current world");
+  const before = await fs.lstat(serverDir, { bigint: true });
+  const rename = fs.rename.bind(fs);
+  t.mock.method(fs, "rename", async (source, target) => {
+    if (path.basename(source) === "restored" && target === serverDir)
+      throw new Error("Fixture replacement denied");
+    return rename(source, target);
+  });
+  const result = await panel.request(`/api/backups/${backup.body.id}/restore`, {
+    confirm: true,
+  });
+  assert.equal(result.status, 409, JSON.stringify(result));
+  assert.match(result.body.error, /original files were restored/);
+  assert.doesNotMatch(result.body.error, /Delete /);
+  assert.notEqual(
+    (await fs.lstat(serverDir, { bigint: true })).ino,
+    before.ino,
+    "The model must give the folder a new ID when it moves back.",
+  );
+  assert.deepEqual((await fs.readdir(serverDir)).sort(), [
+    "server.jar",
+    "world.dat",
+  ]);
+  const deleted = await panel.request(
+    "/api/files?path=world.dat",
+    {},
+    "DELETE",
+  );
+  assert.equal(deleted.status, 200, JSON.stringify(deleted));
+  const recovered = await panel.request(
+    `/api/files/recycle-bin/${deleted.body.recycled.id}/restore`,
+    {},
+  );
+  assert.equal(recovered.status, 200, JSON.stringify(recovered));
+  assert.equal(
+    await fs.readFile(path.join(serverDir, "world.dat"), "utf8"),
+    "current world",
+  );
+  t.mock.restoreAll();
+});
+
+test("a folder substituted right after a rollback where moving a folder changes its ID is not adopted", async (t) => {
+  const { serverDir, directory, boot } = await fixture(t);
+  t.mock.method(
+    fs,
+    "lstat",
+    fatFileIds({ root: directory, freshEntries: true }).wrap(fs.lstat),
+  );
+  const panel = await boot();
+  await fs.writeFile(path.join(serverDir, "world.dat"), "saved world");
+  const backup = await panel.request("/api/backups", {
+    name: "FAT rollback substitution",
+  });
+  assert.equal(backup.status, 201, JSON.stringify(backup));
+  const parked = path.join(directory, "parked-original");
+  const rename = fs.rename.bind(fs);
+  t.mock.method(fs, "rename", async (source, target) => {
+    if (path.basename(source) === "restored" && target === serverDir)
+      throw new Error("Fixture replacement denied");
+    await rename(source, target);
+    if (path.basename(source) === "previous" && target === serverDir) {
+      await rename(serverDir, parked);
+      await fs.mkdir(serverDir);
+      await fs.writeFile(path.join(serverDir, "other.txt"), "keep");
+    }
+  });
+  const result = await panel.request(`/api/backups/${backup.body.id}/restore`, {
+    confirm: true,
+  });
+  assert.equal(result.status, 409, JSON.stringify(result));
+  const deleted = await panel.request(
+    "/api/files?path=other.txt",
+    {},
+    "DELETE",
+  );
+  assert.equal(deleted.status, 409, JSON.stringify(deleted));
+  t.mock.restoreAll();
+  assert.equal(
+    await fs.readFile(path.join(serverDir, "other.txt"), "utf8"),
+    "keep",
+  );
+  assert.equal(
+    await fs.readFile(path.join(parked, "world.dat"), "utf8"),
+    "saved world",
+  );
+});
