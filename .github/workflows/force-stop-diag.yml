@@ -1,0 +1,43 @@
+name: Force Stop diagnostics (temporary)
+
+on:
+  push:
+    branches: [claude/quirky-keller-nw1zwz]
+    paths: [diag/**, .github/workflows/force-stop-diag.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    name: Windows process identity diagnostics
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: "24"
+          architecture: x64
+          package-manager-cache: false
+
+      - name: Install pinned pnpm
+        uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
+        with:
+          run_install: false
+          cache: true
+          cache_dependency_path: pnpm-lock.yaml
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run diagnostics
+        run: node diag/force-stop-diag.mjs
