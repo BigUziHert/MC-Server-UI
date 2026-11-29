@@ -12,6 +12,7 @@ const root = await fs.realpath(
   await fs.mkdtemp(path.join(os.tmpdir(), "diag-cut-load-")),
 );
 const errorCounts = {};
+const stats = { compared: 0, numberInoEqual: 0, bigInoEqual: 0, birthEqual: 0, maxSequence: 0 };
 const outcomes = {};
 let printed = 0;
 for (let iteration = 0; iteration < iterations; iteration++) {
@@ -39,6 +40,11 @@ for (let iteration = 0; iteration < iterations; iteration++) {
       },
     );
   let targetChecks = 0;
+  let createdIds, claimedIds;
+  const ids = async (target, stat) => {
+    const big = await fs.lstat(target, { bigint: true });
+    return { number: stat.ino, big: big.ino, sequence: Number(big.ino >> 48n), birth: stat.birthtimeMs, bigBirth: big.birthtimeNs };
+  };
   const hooks = {
     link: async (from, to) => {
       if (from === path.join(sourceDir, "b.txt")) throw new Error("publication failed");
@@ -46,6 +52,9 @@ for (let iteration = 0; iteration < iterations; iteration++) {
     },
     lstat: async (target) => {
       const stat = await record("realLstat", [target], fs.lstat(target));
+      if (target === destination && targetChecks === 0) createdIds = await ids(target, stat);
+      if (target.includes(".mc-panel-move-") && path.basename(target) === "source" && !claimedIds)
+        claimedIds = await ids(target, stat);
       if (target === destination && ++targetChecks === 2) {
         await record("hookUnlink", [destination], fs.unlink(destination));
         await record(
@@ -84,15 +93,23 @@ for (let iteration = 0; iteration < iterations; iteration++) {
   } catch (cause) {
     message = cause.message;
   }
+  if (conflictingRestore && createdIds && claimedIds) {
+    stats.compared++;
+    if (claimedIds.number === createdIds.number) stats.numberInoEqual++;
+    if (claimedIds.big === createdIds.big) stats.bigInoEqual++;
+    if (claimedIds.birth === createdIds.birth) stats.birthEqual++;
+    stats.maxSequence = Math.max(stats.maxSequence, createdIds.sequence, claimedIds.sequence);
+  }
   const ok = (conflictingRestore ? /Destination data was retained/ : /publication failed/).test(message);
   const kind = `${conflictingRestore ? "conflict" : "plain"}:${ok ? "ok" : "UNEXPECTED"}`;
   outcomes[kind] = (outcomes[kind] ?? 0) + 1;
   if (!ok && printed++ < 5) {
     console.log(`[load] #${iteration} ${kind} message=${JSON.stringify(message.slice(0, 160))}`);
-    console.log(`[load]   calls: ${calls.join(" | ")}`);
+    console.log(`[load]   created ${JSON.stringify(createdIds, (k, v) => typeof v === "bigint" ? String(v) : v)}`);
+    console.log(`[load]   claimed ${JSON.stringify(claimedIds, (k, v) => typeof v === "bigint" ? String(v) : v)}`);
   }
   await fs.rm(sourceDir, { recursive: true, force: true }).catch(() => {});
 }
-console.log(`[load] outcomes ${JSON.stringify(outcomes)}`);
+console.log(`[load] outcomes ${JSON.stringify(outcomes)} identity ${JSON.stringify(stats)}`);
 console.log(`[load] non-ENOENT/EEXIST errors by call ${JSON.stringify(errorCounts)}`);
 await fs.rm(root, { recursive: true, force: true }).catch(() => {});
