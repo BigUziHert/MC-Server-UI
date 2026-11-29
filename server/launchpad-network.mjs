@@ -297,17 +297,18 @@ export async function downloadVerified(
     throw deadline.reason(cause);
   } finally {
     deadline.close();
-    await handle?.close();
     if (owned && !complete) {
-      // Remove only the file this attempt created, after closing its handle.
-      // EEXIST and externally replaced stages never authorize deleting a path.
-      // Identities are exact (file-identity.mjs).
+      // Remove only the file this attempt created, by exact identity. Check it
+      // against the still-open handle: once closed, a FAT or exFAT file's ID can
+      // pass to a same-named replacement. EEXIST and externally replaced stages
+      // never authorize deleting a path.
       try {
         const current = await fs.lstat(target, EXACT);
         if (
           current.isFile() &&
           !current.isSymbolicLink() &&
           sameFile(current, owned) &&
+          sameFile(current, await handle.stat(EXACT)) &&
           (await fs.realpath(path.dirname(target))) === parentIdentity
         )
           await fs.unlink(target);
@@ -315,6 +316,7 @@ export async function downloadVerified(
         /* Preserve the original transfer failure. */
       }
     }
+    await handle?.close();
   }
   return size;
 }

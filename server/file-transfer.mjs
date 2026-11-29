@@ -787,21 +787,26 @@ export async function copyServerFiles({
           );
           await output.sync();
         } catch (cause) {
-          await output?.close();
-          output = undefined;
           if (created) {
             // Remove only our incomplete file, never a substituted destination.
-            const checked = await target(row.destinationRelative).catch(
-              () => null,
-            );
-            const currentTarget = checked && (await statOrNull(io, checked));
-            if (
-              currentTarget &&
-              identity(currentTarget, created) &&
-              !currentTarget.isSymbolicLink()
-            )
-              await io.unlink(checked).catch(() => {});
+            // Check it against the still-open handle: once closed, a FAT or
+            // exFAT file's ID can pass to a same-named replacement.
+            try {
+              const checked = await target(row.destinationRelative);
+              const currentTarget = await statOrNull(io, checked);
+              if (
+                currentTarget &&
+                !currentTarget.isSymbolicLink() &&
+                identity(currentTarget, created) &&
+                identity(currentTarget, await output.stat(EXACT))
+              )
+                await io.unlink(checked);
+            } catch {
+              // Keep the copy failure; an unverified file is retained.
+            }
           }
+          await output?.close();
+          output = undefined;
           throw cause;
         } finally {
           await input.close();
