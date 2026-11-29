@@ -1285,12 +1285,18 @@ export async function createPanel(options = {}) {
               },
             )
           : undefined;
-      terminationTarget = { child, tree };
-      // Record the tree while its launcher is alive: now, once the server is
-      // ready, and when a stop begins. Force Stop then still recognizes the
-      // server process if a launcher such as run.bat exits before it.
-      const rememberTree = () => void tree?.observe?.();
-      rememberTree();
+      // A launcher (startup script or executable) can exit before the server
+      // process it started. Record the tree while the launcher is alive: now,
+      // once the server is ready, and when a stop begins. Force Stop then still
+      // recognizes that server process. Java started directly is the server
+      // itself, and Force Stop identifies it while it runs.
+      const remember = ["script", "executable"].includes(
+        configuration.launchType,
+      )
+        ? () => void tree?.observe?.()
+        : () => {};
+      terminationTarget = { child, tree, remember };
+      remember();
       startupMetadata = {
         ...metadataFor(configuration, detectedStartup),
         ...(detectedStartup.gameVersion
@@ -1314,7 +1320,7 @@ export async function createPanel(options = {}) {
           clearTimeout(stopTimer);
           // A stop typed in game or at the server console begins here. A stop
           // requested by the panel already refreshed the tree.
-          if (status !== "stopping") rememberTree();
+          if (status !== "stopping") remember();
           status = "stopping";
           clearPlayers();
         },
@@ -1345,7 +1351,7 @@ export async function createPanel(options = {}) {
         if (!listening) return;
         becameReady = true;
         status = "running";
-        rememberTree();
+        remember();
         void lifecycleAudit(
           restarting ? "Server restarted" : "Server started",
           `${configuration.name} is ready to accept players.`,
@@ -1580,8 +1586,7 @@ export async function createPanel(options = {}) {
       const stop = processStop;
       processStopActor = requestActor.getStore() ?? "Local administrator";
       // Refresh the remembered tree before the launcher can exit.
-      if (terminationTarget?.child === child)
-        void terminationTarget.tree?.observe?.();
+      if (terminationTarget?.child === child) terminationTarget.remember();
       // Bound an unresponsive wrapper, but never interrupt Minecraft after it
       // confirms graceful shutdown. A trailing batch pause is handled on stdout.
       if (["script", "executable"].includes(configuration.launchType)) {

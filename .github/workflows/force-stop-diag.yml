@@ -45,7 +45,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm build
 
-      - name: Validate the fix (3 full suites and 10 isolated real-test runs beside a clock monitor)
+      - name: Validate the final fix (3 full suites and 10 isolated real-test runs beside a clock monitor)
         run: |
           $monitor = Start-Process -FilePath node -ArgumentList 'diag/clock-monitor.mjs','900000' -NoNewWindow -PassThru -RedirectStandardOutput monitor.log
           $failures = 0

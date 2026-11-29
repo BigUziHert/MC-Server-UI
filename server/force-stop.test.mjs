@@ -28,6 +28,10 @@ async function fixture(t, options = {}) {
   const panel = await createPanel({
     dataDir: root,
     jar: "server.jar",
+    // A run.bat launcher instead of Java started directly.
+    ...(options.launcher
+      ? { launchType: "script", launchScript: "run.bat" }
+      : {}),
     useEnvironment: false,
     scheduler: false,
     stopTimeoutMs: 20,
@@ -81,6 +85,11 @@ async function fixture(t, options = {}) {
   });
   await fs.writeFile(path.join(panel.serverDir, "server.jar"), "fixture");
   await fs.writeFile(path.join(panel.serverDir, "eula.txt"), "eula=true\n");
+  if (options.launcher)
+    await fs.writeFile(
+      path.join(panel.serverDir, "run.bat"),
+      "@echo off\r\njava -jar server.jar nogui\r\npause\r\n",
+    );
   const listener = await new Promise((resolve) => {
     const server = panel.app.listen(0, "127.0.0.1", () => resolve(server));
   });
@@ -296,6 +305,34 @@ for (const remainingExitsNaturally of [false, true]) {
 }
 
 test(
+  "Windows records the tree before Force Stop only for launchers",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    for (const launcher of [false, true]) {
+      let snapshots = 0;
+      const f = await fixture(t, {
+        launcher,
+        createWindowsProcessTree: (child, settings) =>
+          createWindowsProcessTree(child, {
+            ...settings,
+            readSnapshot: async () => {
+              snapshots++;
+              return [];
+            },
+          }),
+      });
+      if (launcher) await eventually(() => snapshots >= 2);
+      const beforeStop = snapshots;
+      assert.equal((await f.power("stop")).status, 200);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (launcher) assert.ok(snapshots > beforeStop, "a stop refreshes it");
+      // Java started directly is the server process itself.
+      else assert.equal(snapshots, 0);
+    }
+  },
+);
+
+test(
   "Windows Force Stop ends a server process whose launcher exited first",
   { skip: process.platform !== "win32" },
   async (t) => {
@@ -303,6 +340,7 @@ test(
     let snapshots = 0;
     const targeted = [];
     const f = await fixture(t, {
+      launcher: true,
       createWindowsProcessTree: (child, { startedAt }) => {
         const createdAt = String(
           621355968000000000n + BigInt(startedAt) * 10000n,

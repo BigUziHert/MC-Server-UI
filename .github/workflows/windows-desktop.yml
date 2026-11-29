@@ -2,7 +2,7 @@ name: Windows desktop
 
 on:
   push:
-    branches: [dev, claude/quirky-keller-nw1zwz]
+    branches: [dev]
   workflow_dispatch:
 
 permissions:
