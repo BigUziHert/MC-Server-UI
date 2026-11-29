@@ -45,12 +45,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm build
 
-      - name: Cut-rollback scenario under full-suite load
+      - name: Validate the cut-rollback fix (load replay, 2 full suites, 30 isolated runs)
         run: |
-          try {
-            Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,OnAccessProtectionEnabled,BehaviorMonitorEnabled | Format-List | Out-String | Write-Output
-            Write-Output "Exclusions: $((Get-MpPreference).ExclusionPath -join '; ')"
-          } catch { Write-Output "Defender status unavailable: $_" }
+          $failures = 0
           Write-Output "=== idle baseline"
           node diag/cut-rollback-load.mjs 300
           $load = Start-Process -FilePath node -ArgumentList '--test','--test-timeout=30000','--test-reporter=dot','server/*.test.mjs','desktop/*.test.mjs' -NoNewWindow -PassThru -RedirectStandardOutput load.log -RedirectStandardError load.err
@@ -62,4 +59,17 @@ jobs:
           }
           $load.WaitForExit()
           Write-Output "=== load suite exit $($load.ExitCode)"
-          Get-Content load.log -Tail 12
+          if ($load.ExitCode -ne 0) { $failures++; Get-Content load.log -Tail 40 }
+          for ($i = 1; $i -le 2; $i++) {
+            pnpm test *> "test-$i.log"
+            $code = $LASTEXITCODE
+            Write-Output "=== suite $i exit $code"
+            Select-String -Path "test-$i.log" -Pattern '^\s*✖|ℹ (tests|pass|fail|cancelled) ' | ForEach-Object { $_.Line }
+            if ($code -ne 0) { $failures++ }
+          }
+          for ($i = 1; $i -le 30; $i++) {
+            node --test --test-reporter=spec --test-name-pattern="cut rollback|cut preserves a replacement" server/file-transfer.test.mjs *> "ft-$i.log"
+            if ($LASTEXITCODE -ne 0) { $failures++; Select-String -Path "ft-$i.log" -Pattern '✖|Error|Input' | Select-Object -First 12 | ForEach-Object { $_.Line } }
+          }
+          Write-Output "=== failures $failures"
+          exit $failures

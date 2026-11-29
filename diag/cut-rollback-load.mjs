@@ -43,15 +43,15 @@ for (let iteration = 0; iteration < iterations; iteration++) {
   let createdIds, claimedIds;
   const ids = async (target, stat) => {
     const big = await fs.lstat(target, { bigint: true });
-    return { number: stat.ino, big: big.ino, sequence: Number(big.ino >> 48n), birth: stat.birthtimeMs, bigBirth: big.birthtimeNs };
+    return { number: Number(stat.ino), big: big.ino, sequence: Number(big.ino >> 48n), birth: Number(stat.birthtimeMs), bigBirth: big.birthtimeNs };
   };
   const hooks = {
     link: async (from, to) => {
       if (from === path.join(sourceDir, "b.txt")) throw new Error("publication failed");
       await record("realLink", [from, to], fs.link(from, to));
     },
-    lstat: async (target) => {
-      const stat = await record("realLstat", [target], fs.lstat(target));
+    lstat: async (target, options) => {
+      const stat = await record("realLstat", [target], fs.lstat(target, options));
       if (target === destination && targetChecks === 0) createdIds = await ids(target, stat);
       if (target.includes(".mc-panel-move-") && path.basename(target) === "source" && !claimedIds)
         claimedIds = await ids(target, stat);
