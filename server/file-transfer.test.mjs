@@ -13,6 +13,7 @@ import {
   MAX_UPLOAD_FILES_PER_BATCH,
 } from "./file-transfer.mjs";
 import { createFleet, safePath } from "./index.mjs";
+import { ORIGINAL_ID, fileIdCollision } from "./fixtures/file-id-collision.mjs";
 
 const json = (body) => ({
   method: "POST",
@@ -1033,6 +1034,64 @@ test("source changes or revoked access remove only the incomplete new file and p
     await missing(path.join(f.serverDir, "proof"));
     assert.ok((await fs.stat(source)).size >= 2_100_000);
   }
+});
+
+test("copy cleanup keeps a same-named file that took over a moved partial copy's FAT file ID and creation time", async (t) => {
+  // FAT and exFAT file IDs are directory entry positions. A partial copy moved
+  // to another folder gets a new ID, and a file then created under its old
+  // name can take the old entry's ID and, by tunneling, its creation time.
+  // Only the copy's still-open handle tells them apart.
+  const f = await fixture(t);
+  const source = path.join(f.sourceDir, "proof");
+  const destination = path.join(f.serverDir, "proof");
+  await fs.writeFile(source, Buffer.alloc(2_100_000, 40));
+  const collision = fileIdCollision();
+  const open = fs.open;
+  let moved = false;
+  await assert.rejects(
+    f.copy({
+      paths: ["proof"],
+      fileSystem: {
+        ...fs,
+        lstat: collision.wrap(fs.lstat),
+        open: async (...args) => {
+          const handle = await open(...args);
+          if (args[0] === destination && args[1] === "wx") {
+            collision.set(
+              (await handle.stat({ bigint: true })).ino,
+              ORIGINAL_ID,
+            );
+            return collision.wrapHandle(handle);
+          }
+          if (args[0] !== source || args[1] !== "r") return handle;
+          return {
+            stat: (...options) => handle.stat(...options),
+            close: () => handle.close(),
+            read: async (...readArgs) => {
+              const result = await handle.read(...readArgs);
+              if (moved) return result;
+              moved = true;
+              const partial = (await fs.lstat(destination, { bigint: true }))
+                .ino;
+              await fs.rename(destination, path.join(f.root, "moved-partial"));
+              await fs.writeFile(destination, "replacement");
+              collision.set(partial, ORIGINAL_ID + 4096n);
+              collision.set(
+                (await fs.lstat(destination, { bigint: true })).ino,
+                ORIGINAL_ID,
+              );
+              throw Object.assign(new Error("fixture read failure"), {
+                code: "EIO",
+              });
+            },
+          };
+        },
+      },
+    }),
+    /fixture read failure/,
+  );
+  assert.equal(moved, true);
+  assert.equal(await fs.readFile(destination, "utf8"), "replacement");
 });
 
 test(

@@ -5,6 +5,7 @@ import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
 import { downloadVerified, providerJson } from "./launchpad-network.mjs";
+import { ORIGINAL_ID, fileIdCollision } from "./fixtures/file-id-collision.mjs";
 
 test("CurseForge download credentials rotate at execution and only follow trusted CDN redirects", async (t) => {
   const f = await downloadFixture(t, Buffer.from("fixture"));
@@ -108,6 +109,48 @@ test("failed download never deletes a pre-existing target", async (t) => {
     { code: "EEXIST" },
   );
   assert.equal(await fs.readFile(f.target, "utf8"), "external file");
+});
+
+test("a failed download keeps a same-named file that took over its partial file's FAT ID and creation time", async (t) => {
+  // FAT and exFAT file IDs are directory entry positions. The partial file,
+  // moved to another folder, gets a new ID; a file then created under its old
+  // name can take the old ID and, by tunneling, its creation time. Only the
+  // download's still-open handle tells them apart.
+  const f = await downloadFixture(t, Buffer.from("fixture"));
+  const elsewhere = path.join(path.dirname(f.target), "elsewhere");
+  await fs.mkdir(elsewhere);
+  const collision = fileIdCollision();
+  const { open, lstat } = fs;
+  t.mock.method(fs, "lstat", collision.wrap(lstat));
+  t.mock.method(fs, "open", async (...args) => {
+    const handle = await open(...args);
+    if (args[0] !== f.target || args[1] !== "wx") return handle;
+    collision.set((await handle.stat({ bigint: true })).ino, ORIGINAL_ID);
+    return collision.wrapHandle(handle);
+  });
+  await assert.rejects(
+    downloadVerified(f.file, f.target, f.hosts, async () => ({
+      ok: true,
+      status: 200,
+      body: (async function* () {
+        yield Buffer.from("fix");
+        const partial = (await lstat(f.target, { bigint: true })).ino;
+        await fs.rename(f.target, path.join(elsewhere, "partial"));
+        await fs.writeFile(f.target, "replacement");
+        collision.set(partial, ORIGINAL_ID + 4096n);
+        collision.set(
+          (await lstat(f.target, { bigint: true })).ino,
+          ORIGINAL_ID,
+        );
+        throw Object.assign(new Error("fixture connection reset"), {
+          code: "ECONNRESET",
+        });
+      })(),
+    })),
+    /fixture connection reset/,
+  );
+  t.mock.restoreAll();
+  assert.equal(await fs.readFile(f.target, "utf8"), "replacement");
 });
 
 test("Retry-After preserves long deadlines and HTTP dates", async () => {
