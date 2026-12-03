@@ -13,6 +13,9 @@ import {
   isContentPath,
 } from "./launchpad-target.mjs";
 
+/** The most installed files one removal review may move to Recycle Bin. */
+export const maxRemovalBatch = 100;
+
 export function createModRemoval(ctx) {
   const plans = new Map(),
     pending = new Set(),
@@ -48,7 +51,7 @@ export function createModRemoval(ctx) {
     inspect,
     type = "mod",
     folder = "mods",
-    selectedPath,
+    selectedPaths = new Set(),
     contentScope = "server",
   ) => {
     const directory = await ctx.safePath(ctx.serverDir, folder);
@@ -80,10 +83,11 @@ export function createModRemoval(ctx) {
           `${entry.name} is not a regular ${type} file. Review it in File Manager.`,
         );
       const stamp = ctx.fileStamp(before);
-      // The selected file is always hashed afresh; other files use their full
+      // Selected files are always hashed afresh; other files use their full
       // identity/timestamps to invalidate the reviewed dependency snapshot.
-      const sha512 =
-        relative === selectedPath ? await ctx.fileHash(target) : null;
+      const sha512 = selectedPaths.has(relative)
+        ? await ctx.fileHash(target)
+        : null;
       const row = {
         path: relative,
         title: entry.name,
@@ -152,29 +156,49 @@ export function createModRemoval(ctx) {
             : type === "plugin"
               ? "plugins"
               : `${current.world || "world"}/datapacks`);
-        if (!isContentPath(input.path, folder, { type, target }))
-          throw error(400, `Choose an installed ${type} to remove.`);
+        // One file uses `path`; a batch uses `paths` and is checked as a whole,
+        // so a library may leave together with every mod that requires it.
+        const requested =
+          input.paths === undefined ? [input.path] : input.paths;
+        if (
+          !Array.isArray(requested) ||
+          !requested.length ||
+          requested.length > maxRemovalBatch ||
+          new Set(requested).size !== requested.length
+        )
+          throw error(
+            400,
+            `Choose between 1 and ${maxRemovalBatch} different installed ${type}s to remove.`,
+          );
+        for (const value of requested)
+          if (!isContentPath(value, folder, { type, target }))
+            throw error(400, `Choose an installed ${type} to remove.`);
         const rows = await inventory(
           current.loader,
           true,
           type,
           folder,
-          input.path,
+          new Set(requested),
           target,
         );
-        const selected = rows.find((row) => row.path === input.path);
-        if (!selected)
+        const selectedRows = requested.map((value) =>
+          rows.find((row) => row.path === value),
+        );
+        if (selectedRows.some((row) => !row))
           throw error(
             404,
-            `This installed ${type} no longer exists. Refresh installed ${type}s.`,
+            requested.length === 1
+              ? `This installed ${type} no longer exists. Refresh installed ${type}s.`
+              : `A selected ${type} no longer exists. Refresh installed ${type}s.`,
           );
+        const removing = new Set(selectedRows);
         // A bundled library can also be supplied by a standalone mod or another
         // bundle (including the dependent's own JAR). Keep each version: an old
         // copy with the same ID must not hide the loss of a compatible library.
         const remaining = new Map(),
           requirements = new Map();
         for (const row of rows) {
-          if (row === selected) continue;
+          if (removing.has(row)) continue;
           for (const { id, version } of row.providers ?? []) {
             if (!remaining.has(id)) remaining.set(id, new Set());
             remaining.get(id).add(version);
@@ -184,12 +208,14 @@ export function createModRemoval(ctx) {
             requirements.get(id).push(range);
           }
         }
-        const provided = new Set(selected.provided ?? []);
+        const provided = new Set(
+          selectedRows.flatMap((row) => row.provided ?? []),
+        );
         const stillProvided = (id) => {
           const ranges = requirements.get(id) ?? [];
-          const removedVersions = (selected.providers ?? []).filter(
-            (value) => value.id === id,
-          );
+          const removedVersions = selectedRows
+            .flatMap((row) => row.providers ?? [])
+            .filter((value) => value.id === id);
           return [...(remaining.get(id) ?? [])].some((version) => {
             if (
               ["forge", "neoforge"].includes(current.loader) &&
@@ -215,7 +241,7 @@ export function createModRemoval(ctx) {
         const dependents = rows
           .filter(
             (row) =>
-              row !== selected &&
+              !removing.has(row) &&
               row.required?.some(
                 (id) => provided.has(id) && !stillProvided(id),
               ),
@@ -225,8 +251,11 @@ export function createModRemoval(ctx) {
           .filter((row) => row.issue)
           .map((row) => row.issue);
         const result = {
-          title: selected.title || selected.path,
-          files: [{ path: selected.path, size: selected.size }],
+          title:
+            selectedRows.length === 1
+              ? selectedRows[0].title || selectedRows[0].path
+              : `${selectedRows.length} ${type}s`,
+          files: selectedRows.map(({ path, size }) => ({ path, size })),
           dependents,
           warnings,
           blocked: dependents.length > 0,
@@ -241,7 +270,7 @@ export function createModRemoval(ctx) {
           type,
           target,
           folder,
-          path: selected.path,
+          paths: requested,
           loader: current.loader,
           snapshot: snapshot(rows),
           requiresAcknowledgement: result.requiresAcknowledgement,
@@ -305,7 +334,7 @@ export function createModRemoval(ctx) {
                   false,
                   plan.type,
                   plan.folder,
-                  plan.path,
+                  new Set(plan.paths),
                   plan.target,
                 ),
               ) !== plan.snapshot
@@ -316,26 +345,46 @@ export function createModRemoval(ctx) {
               );
             plans.delete(input.planId);
             metadata.clear();
-            const recycled = await ctx.recycle(plan.path).catch((cause) => {
-              throw contentFileChangeError(cause, current.status);
-            });
-            try {
-              await ctx.onRemoved(plan.path, plan.type);
-            } catch (cause) {
-              try {
-                await ctx.restore(recycled.id);
-              } catch {
+            // A batch is all or nothing: a library must never leave while a
+            // mod that requires it stays because a later file failed.
+            const recycled = [];
+            const single = plan.paths.length === 1;
+            const restoreRecycled = async () => {
+              let preserved = false;
+              for (const item of [...recycled].reverse())
+                await ctx.restore(item.id).catch(() => {
+                  preserved = true;
+                });
+              if (preserved)
                 throw error(
                   409,
-                  "Removal could not finish. The original file is preserved in Recycle Bin and needs restoring.",
+                  single
+                    ? "Removal could not finish. The original file is preserved in Recycle Bin and needs restoring."
+                    : "Removal could not finish. Some original files are preserved in Recycle Bin and need restoring.",
                 );
+            };
+            for (const relative of plan.paths) {
+              try {
+                recycled.push(await ctx.recycle(relative));
+              } catch (cause) {
+                await restoreRecycled();
+                throw contentFileChangeError(cause, current.status);
               }
+            }
+            try {
+              await ctx.onRemoved(plan.paths, plan.type);
+            } catch {
+              await restoreRecycled();
               throw error(
                 500,
-                "Removal could not be saved. The original file was restored.",
+                single
+                  ? "Removal could not be saved. The original file was restored."
+                  : "Removal could not be saved. The original files were restored.",
               );
             }
-            return { ok: true, path: plan.path, recycled };
+            return single
+              ? { ok: true, path: plan.paths[0], recycled: recycled[0] }
+              : { ok: true, paths: plan.paths, recycled };
           });
         } finally {
           busy = false;

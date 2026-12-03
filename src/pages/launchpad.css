@@ -154,6 +154,55 @@
   color: var(--muted);
   font-size: 11px;
 }
+.launchpad-result-count-selectable {
+  justify-content: space-between;
+  min-height: 32px;
+}
+.launchpad-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.launchpad-selection-summary {
+  margin-right: 4px;
+  color: var(--text);
+  font-size: 12px;
+}
+.launchpad-selection-bar .btn.small {
+  min-height: 32px;
+  padding: 6px 10px;
+  font-size: 11px;
+}
+.launchpad-selection-name {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.launchpad-select {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.launchpad-installed-row .launchpad-select {
+  align-self: center;
+}
+.launchpad-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+.launchpad-select:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+.launchpad-installed-list .launchpad-installed-row.launchpad-row-selected {
+  background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+}
 .launchpad-project {
   display: flex;
   gap: 18px;

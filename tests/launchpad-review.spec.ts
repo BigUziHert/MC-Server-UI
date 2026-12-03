@@ -2120,3 +2120,154 @@ test("modpack installation waits for the requested backup and stops on backup fa
     page.getByRole("heading", { name: "Recycle Bin", exact: true }),
   ).toBeVisible();
 });
+
+test("checked installed mods can be updated, disabled and removed together", async ({
+  page,
+}) => {
+  await catalog(page);
+  // Registered later, so this config (with batch removal) takes precedence.
+  await page.route(/\/api\/launchpad(?:\?.*)?$/, (route) =>
+    route.fulfill({
+      json: {
+        platforms: [
+          { id: "modrinth", name: "modrinth", available: true, types: ["mod"] },
+        ],
+        status: "offline",
+        liveContentChanges: true,
+        bulkRemoval: true,
+        gameVersion: "1.21.1",
+        loader: "neoforge",
+        gameVersions: ["1.21.1"],
+        warnings: [],
+      },
+    }),
+  );
+  let items = [
+    { ...installed("Alpha"), active: true },
+    { ...installed("Beta"), active: true },
+    { ...installed("Gamma"), active: true, update: null },
+  ];
+  await page.route("**/api/launchpad/installed?**", (route) =>
+    route.fulfill({ json: { items, warnings: [] } }),
+  );
+  let updates: { updates: { replacePath: string }[] } | undefined;
+  await page.route("**/api/launchpad/updates/preview", (route) => {
+    updates = route.request().postDataJSON();
+    return route.fulfill({ json: plan });
+  });
+  await page.route("**/api/launchpad/preview/*/cancel", (route) =>
+    route.fulfill({ json: { cancelled: true } }),
+  );
+  const activeRequests: { path: string; active: boolean }[] = [];
+  await page.route("**/api/launchpad/active", (route) => {
+    const body = route.request().postDataJSON();
+    activeRequests.push({ path: body.path, active: body.active });
+    const path = body.active
+      ? body.path.replace(/\.disabled$/, "")
+      : `${body.path}.disabled`;
+    items = items.map((item) =>
+      item.path === body.path ? { ...item, path, active: body.active } : item,
+    );
+    return route.fulfill({
+      json: {
+        path,
+        active: body.active,
+        modifiedAt: "2026-12-01T00:00:00Z",
+        addedAt: "2026-11-01T00:00:00Z",
+      },
+    });
+  });
+  const removalReviews: string[][] = [];
+  await page.route("**/api/launchpad/removal-preview", (route) => {
+    const paths: string[] = route.request().postDataJSON().paths;
+    removalReviews.push(paths);
+    const blocked = !paths.includes("mods/Beta.jar");
+    return route.fulfill({
+      json: {
+        ...(blocked ? {} : { planId: "removal" }),
+        title: `${paths.length} mods`,
+        files: paths.map((path) => ({ path, size: 100 })),
+        dependents: blocked ? [{ path: "mods/Beta.jar", title: "Beta" }] : [],
+        warnings: [],
+        blocked,
+      },
+    });
+  });
+  let removed: unknown;
+  await page.route("**/api/launchpad/remove", (route) => {
+    removed = route.request().postDataJSON();
+    const paths = new Set(removalReviews.at(-1));
+    items = items.filter((item) => !paths.has(item.path));
+    return route.fulfill({ json: { ok: true } });
+  });
+
+  await page.goto("/#launchpad");
+  await page.getByRole("switch", { name: "Show installed content" }).check();
+  const bar = page.getByRole("group", { name: "Selected mods" });
+  await expect(page.getByRole("article", { name: "Gamma" })).toBeVisible();
+  await expect(bar).toBeHidden();
+
+  const all = page.getByRole("checkbox", {
+    name: "Select all items on this page",
+  });
+  await all.check();
+  await expect(bar.getByText("3 selected", { exact: true })).toBeVisible();
+  await all.uncheck();
+  await expect(bar).toBeHidden();
+
+  await page
+    .getByRole("checkbox", { name: "Select Alpha", exact: true })
+    .check();
+  await page
+    .getByRole("checkbox", { name: "Select Gamma", exact: true })
+    .check();
+  await expect(all).toHaveAttribute("aria-checked", "mixed");
+  await expect(bar.getByText("2 selected", { exact: true })).toBeVisible();
+
+  // Only checked rows with an update are reviewed.
+  await bar.getByRole("button", { name: "Update 1", exact: true }).click();
+  const review = page.getByRole("dialog", { name: "Review installation" });
+  await expect(review).toBeVisible();
+  expect(updates?.updates.map((item) => item.replacePath)).toEqual([
+    "mods/Alpha.jar",
+  ]);
+  await review.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(review).not.toBeVisible();
+
+  // Disabling renames the files and keeps them checked under the new names.
+  await bar.getByRole("button", { name: "Disable", exact: true }).click();
+  await expect(
+    bar.getByRole("button", { name: "Enable", exact: true }),
+  ).toBeVisible();
+  expect(activeRequests).toEqual([
+    { path: "mods/Alpha.jar", active: false },
+    { path: "mods/Gamma.jar", active: false },
+  ]);
+  await expect(bar.getByText("2 selected", { exact: true })).toBeVisible();
+  await bar.getByRole("button", { name: "Enable", exact: true }).click();
+  await expect(
+    bar.getByRole("button", { name: "Disable", exact: true }),
+  ).toBeVisible();
+  expect(activeRequests.slice(2)).toEqual([
+    { path: "mods/Alpha.jar.disabled", active: true },
+    { path: "mods/Gamma.jar.disabled", active: true },
+  ]);
+
+  // A blocked batch can take the listed dependents and be reviewed again.
+  await bar.getByRole("button", { name: "Remove", exact: true }).click();
+  const blocked = page.getByRole("dialog", { name: "Mod removal blocked" });
+  await expect(blocked.getByText("Beta", { exact: true })).toBeVisible();
+  expect(removalReviews[0]).toEqual(["mods/Alpha.jar", "mods/Gamma.jar"]);
+  await blocked.getByRole("button", { name: "Select them too" }).click();
+  const confirm = page.getByRole("dialog", { name: "Remove 3 mods" });
+  await confirm.getByRole("button", { name: "Remove 3 mods" }).click();
+  await expect(confirm).not.toBeVisible();
+  expect(removalReviews[1]).toEqual([
+    "mods/Alpha.jar",
+    "mods/Gamma.jar",
+    "mods/Beta.jar",
+  ]);
+  expect(removed).toEqual({ planId: "removal", confirmed: true });
+  await expect(bar).toBeHidden();
+  await expect(page.getByRole("article", { name: "Alpha" })).toHaveCount(0);
+});

@@ -135,6 +135,7 @@ async function fixture(
     mutations: 0,
     locked: false,
     recycleGate: null,
+    recycleFailure: null,
     downloadGate: null,
     network: [],
   };
@@ -153,6 +154,10 @@ async function fixture(
     safePath,
     getServer: async () => state.server,
     recycle: async (relative) => {
+      if (state.recycleFailure === relative)
+        throw Object.assign(new Error("Fixture recycle failure"), {
+          code: "EBUSY",
+        });
       if (state.recycleGate) {
         state.recycleGate.entered.resolve();
         await state.recycleGate.release.promise;
@@ -1283,4 +1288,179 @@ test("cancelled removal plans cannot mutate files", async (t) => {
     /expired/,
   );
   assert.ok(await f.read("mods/example.jar"));
+});
+
+test("a batch removal may take a library together with every mod that requires it", async (t) => {
+  const files = {
+    "library.jar": mod("neoforge", "library"),
+    "consumer.jar": mod("neoforge", "consumer", ["library"]),
+    "other.jar": mod("neoforge", "other"),
+  };
+  const events = [];
+  const f = await fixture(t, {
+    files,
+    audit: async (...event) => events.push(event),
+  });
+  const plan = await f.service.removalPreview({
+    paths: ["mods/library.jar", "mods/consumer.jar"],
+  });
+  assert.equal(plan.blocked, false);
+  assert.equal(plan.title, "2 mods");
+  assert.deepEqual(
+    plan.files.map((value) => value.path),
+    ["mods/library.jar", "mods/consumer.jar"],
+  );
+  assert.deepEqual(plan.dependents, []);
+  const result = await f.service.remove({
+    planId: plan.planId,
+    confirmed: true,
+  });
+  assert.deepEqual(result.paths, ["mods/library.jar", "mods/consumer.jar"]);
+  assert.equal(result.recycled.length, 2);
+  for (const name of ["library.jar", "consumer.jar"])
+    await assert.rejects(f.read(`mods/${name}`), { code: "ENOENT" });
+  assert.deepEqual(await f.read("mods/other.jar"), files["other.jar"]);
+  assert.equal((await f.bin.list()).length, 2);
+  assert.deepEqual(events, [
+    ["Mod deleted", "mods/library.jar moved to Recycle Bin."],
+    ["Mod deleted", "mods/consumer.jar moved to Recycle Bin."],
+  ]);
+  assert.deepEqual(f.state.network, []);
+});
+
+test("a batch removal is blocked by a required dependent left outside the batch", async (t) => {
+  const files = {
+    "library.jar": mod("neoforge", "library"),
+    "consumer.jar": mod("neoforge", "consumer", ["library"]),
+    "other.jar": mod("neoforge", "other"),
+  };
+  const f = await fixture(t, { files });
+  const plan = await f.service.removalPreview({
+    paths: ["mods/library.jar", "mods/other.jar"],
+  });
+  assert.equal(plan.blocked, true);
+  assert.equal(plan.planId, undefined);
+  assert.deepEqual(plan.dependents, [
+    { path: "mods/consumer.jar", title: "consumer" },
+  ]);
+  for (const [name, bytes] of Object.entries(files))
+    assert.deepEqual(await f.read(`mods/${name}`), bytes);
+  assert.deepEqual(await f.bin.list(), []);
+});
+
+test("batch removal reviews reject empty, duplicate, oversized and unsafe selections", async (t) => {
+  const f = await fixture(t, {
+    files: { "one.jar": mod("neoforge", "one") },
+  });
+  for (const paths of [
+    [],
+    ["mods/one.jar", "mods/one.jar"],
+    Array.from({ length: 101 }, (_, index) => `mods/m${index}.jar`),
+    "mods/one.jar",
+  ])
+    await assert.rejects(f.service.removalPreview({ paths }), {
+      status: 400,
+    });
+  for (const paths of [
+    ["mods/one.jar", "../one.jar"],
+    ["mods/one.jar", 7],
+  ])
+    await assert.rejects(f.service.removalPreview({ paths }), {
+      status: 400,
+    });
+  await assert.rejects(
+    f.service.removalPreview({ paths: ["mods/one.jar", "mods/missing.jar"] }),
+    { status: 404 },
+  );
+  assert.deepEqual(await f.bin.list(), []);
+});
+
+test("a failed file in a batch removal restores the files already moved", async (t) => {
+  const files = {
+    "first.jar": mod("neoforge", "first"),
+    "second.jar": mod("neoforge", "second"),
+    "third.jar": mod("neoforge", "third"),
+  };
+  const events = [];
+  const f = await fixture(t, {
+    files,
+    audit: async (...event) => events.push(event),
+  });
+  const plan = await f.service.removalPreview({
+    paths: ["mods/first.jar", "mods/second.jar", "mods/third.jar"],
+  });
+  f.state.recycleFailure = "mods/third.jar";
+  await assert.rejects(
+    f.service.remove({ planId: plan.planId, confirmed: true }),
+  );
+  for (const [name, bytes] of Object.entries(files))
+    assert.deepEqual(await f.read(`mods/${name}`), bytes);
+  assert.deepEqual(await f.bin.list(), []);
+  assert.deepEqual(events, []);
+});
+
+test("receipt persistence failure restores every file in a batch removal", async (t) => {
+  const f = await fixture(t, {
+    files: { "other.jar": mod("neoforge", "other") },
+  });
+  await install(f);
+  const originalReceipts = await f.receipts();
+  const plan = await f.service.removalPreview({
+    paths: ["mods/installed.jar", "mods/other.jar"],
+  });
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (from, to) => {
+    if (String(to) === path.join(f.dataDir, "launchpad", "installed.json"))
+      throw new Error("Fixture receipt write failure");
+    return rename(from, to);
+  });
+  await assert.rejects(
+    f.service.remove({ planId: plan.planId, confirmed: true }),
+    /original files were restored/,
+  );
+  assert.deepEqual(await f.read("mods/installed.jar"), f.payload);
+  assert.ok((await f.read("mods/other.jar")).length > 0);
+  assert.deepEqual(await f.receipts(), originalReceipts);
+  assert.deepEqual(await f.bin.list(), []);
+});
+
+test("a batch removal stays blocked while a kept mod needs a dependent added to the batch", async (t) => {
+  const files = {
+    "library.jar": mod("neoforge", "library"),
+    "consumer.jar": mod("neoforge", "consumer", ["library"]),
+    "addon.jar": mod("neoforge", "addon", ["consumer"]),
+    "kept.jar": mod("neoforge", "kept", ["library"]),
+    "unrelated.jar": mod("neoforge", "unrelated"),
+  };
+  const f = await fixture(t, { files });
+  // Every mod that needs the library is listed at once.
+  const first = await f.service.removalPreview({
+    paths: ["mods/library.jar", "mods/unrelated.jar"],
+  });
+  assert.equal(first.blocked, true);
+  assert.deepEqual(first.dependents.map((item) => item.path).sort(), [
+    "mods/consumer.jar",
+    "mods/kept.jar",
+  ]);
+  // Adding only one dependent still leaves the other mod, and the mod that
+  // needs the added dependent, blocking the batch.
+  const second = await f.service.removalPreview({
+    paths: ["mods/library.jar", "mods/unrelated.jar", "mods/consumer.jar"],
+  });
+  assert.equal(second.blocked, true);
+  assert.deepEqual(second.dependents.map((item) => item.path).sort(), [
+    "mods/addon.jar",
+    "mods/kept.jar",
+  ]);
+  // Removing a consumer never pulls in, or removes, what it depends on.
+  const consumerOnly = await f.service.removalPreview({
+    paths: ["mods/consumer.jar", "mods/addon.jar"],
+  });
+  assert.equal(consumerOnly.blocked, false);
+  assert.deepEqual(
+    consumerOnly.files.map((item) => item.path),
+    ["mods/consumer.jar", "mods/addon.jar"],
+  );
+  for (const [name, bytes] of Object.entries(files))
+    assert.deepEqual(await f.read(`mods/${name}`), bytes);
 });

@@ -594,9 +594,10 @@ export async function createLaunchpad(ctx) {
     isBusy: () => Boolean(active || preparingInstall || activation.busy),
     isRecoveryRequired: () => recoveryRequired,
     onBusyChange: notifyBusy,
-    async onRemoved(relative, type) {
+    async onRemoved(paths, type) {
+      const removed = new Set(paths);
       const previous = receipts;
-      replaceReceipts(receipts.filter((item) => item.path !== relative));
+      replaceReceipts(receipts.filter((item) => !removed.has(item.path)));
       try {
         await saveReceipts();
       } catch (cause) {
@@ -604,21 +605,24 @@ export async function createLaunchpad(ctx) {
         throw cause;
       }
       backgroundChecks.clear();
-      const removedHash =
-        fileCache.get(relative)?.sha512 ??
-        previous.find((item) => item.path === relative)?.sha512;
-      fileCache.delete(relative);
-      if (removedHash)
-        for (const [key] of updateCache)
-          if (JSON.parse(key).at(-1) === removedHash) updateCache.delete(key);
-      try {
-        await ctx.audit?.(
-          `${{ mod: "Mod", plugin: "Plugin", datapack: "Datapack" }[type]} deleted`,
-          `${relative} moved to Recycle Bin.`,
-        );
-      } catch {
-        // Audit storage failure must not undo a completed, recoverable removal.
+      for (const relative of paths) {
+        const removedHash =
+          fileCache.get(relative)?.sha512 ??
+          previous.find((item) => item.path === relative)?.sha512;
+        fileCache.delete(relative);
+        if (removedHash)
+          for (const [key] of updateCache)
+            if (JSON.parse(key).at(-1) === removedHash) updateCache.delete(key);
       }
+      for (const relative of paths)
+        try {
+          await ctx.audit?.(
+            `${{ mod: "Mod", plugin: "Plugin", datapack: "Datapack" }[type]} deleted`,
+            `${relative} moved to Recycle Bin.`,
+          );
+        } catch {
+          // Audit storage failure must not undo a completed, recoverable removal.
+        }
     },
   });
   const activation = createModActivation({
@@ -2334,6 +2338,8 @@ export async function createLaunchpad(ctx) {
       // see explicit target support before sending any AutoModpack requests.
       targets: ["server", "automodpack"],
       liveContentChanges: !ctx.catalogOnly,
+      // Older panels ignore `paths` and would reject a bulk removal review.
+      bulkRemoval: true,
       loaders,
       gameVersions: versionsCache ?? [],
       gameVersion: current.gameVersion ?? null,

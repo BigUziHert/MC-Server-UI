@@ -21,6 +21,8 @@ import {
   Layers3,
   LoaderCircle,
   Package,
+  Power,
+  PowerOff,
   Puzzle,
   RefreshCw,
   SlidersHorizontal,
@@ -159,6 +161,8 @@ type Config = {
   platforms: Platform[];
   targets?: string[];
   liveContentChanges?: boolean;
+  /** The panel can review several installed files for removal together. */
+  bulkRemoval?: boolean;
   gameVersion: string | null;
   loader: string | null;
   status: string;
@@ -299,7 +303,15 @@ type Selection = {
   project: Project;
   installed?: InstalledItem;
   bulk?: boolean;
+  /** The installed items a bulk review updates, in the order they were chosen. */
+  updates?: InstalledItem[];
+  /** A bulk review of checked rows rather than every available update. */
+  chosen?: boolean;
 };
+/** Launchpad reviews at most this many updates in one installation. */
+const maxBulkUpdates = 50;
+/** The panel removes at most this many installed files in one review. */
+const maxBulkRemovals = 100;
 type RemovalPlan = {
   planId?: string;
   title: string;
@@ -824,6 +836,10 @@ export default function Launchpad({
     setReload((value) => value + 1);
   }, []);
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [contentSelection, setContentSelection] = useState<{
+    scope: string;
+    paths: Set<string>;
+  }>(() => ({ scope: "", paths: new Set() }));
   const [versions, setVersions] = useState<Version[]>([]);
   const [versionId, setVersionId] = useState("");
   const [versionsLoading, setVersionsLoading] = useState(false);
@@ -836,7 +852,11 @@ export default function Launchpad({
   const [cleanAccepted, setCleanAccepted] = useState(false);
   const [backupFirst, setBackupFirst] = useState(false);
   const [dialogError, setDialogError] = useState("");
-  const [removal, setRemoval] = useState<InstalledItem | null>(null);
+  const [removal, setRemoval] = useState<{
+    items: InstalledItem[];
+    /** Reviewed from checked rows, so dependents can be added to the batch. */
+    chosen?: boolean;
+  } | null>(null);
   const [removalPlan, setRemovalPlan] = useState<RemovalPlan | null>(null);
   const [removalError, setRemovalError] = useState("");
   const [removalAcknowledged, setRemovalAcknowledged] = useState(false);
@@ -900,6 +920,37 @@ export default function Launchpad({
       item.projectId &&
       !pendingPaths.has(item.path),
   );
+  const availableUpdatePaths = new Set(
+    availableUpdates.map((item) => item.path),
+  );
+  // Checked rows belong to one server and content folder. Paths that are no
+  // longer installed, or are being refreshed, simply drop out.
+  const contentSelectionScope = `${serverId ?? "default"}:${type}:${target ?? ""}`;
+  const chosenPaths =
+    contentSelection.scope === contentSelectionScope
+      ? contentSelection.paths
+      : null;
+  const selectedItems = chosenPaths
+    ? (installed?.items ?? []).filter(
+        (item) => chosenPaths.has(item.path) && !pendingPaths.has(item.path),
+      )
+    : [];
+  const selectedPaths = new Set(selectedItems.map((item) => item.path));
+  const selectedUpdates = selectedItems.filter((item) =>
+    availableUpdatePaths.has(item.path),
+  );
+  function setChosen(change: (paths: Set<string>) => void) {
+    setContentSelection((previous) => {
+      const paths = new Set(
+        previous.scope === contentSelectionScope ? previous.paths : [],
+      );
+      change(paths);
+      return { scope: contentSelectionScope, paths };
+    });
+  }
+  function clearChosen() {
+    setContentSelection({ scope: "", paths: new Set() });
+  }
   const canRecover = allowChanges && status === "offline" && !working;
   const liveContentChanges = config?.liveContentChanges === true;
   const reviewBlock = !allowChanges
@@ -1861,11 +1912,13 @@ export default function Launchpad({
     pending.current = false;
     setBusy(null);
   }
-  async function reviewRemoval(entry: InstalledItem) {
-    if (pending.current || !canReviewRemoval) return;
+  async function reviewRemoval(items: InstalledItem[], chosen = false) {
+    if (pending.current || !canReviewRemoval || !items.length) return;
+    if (items.length > maxBulkRemovals) return;
+    if (items.length > 1 && config?.bulkRemoval !== true) return;
     const currentSession = session.current,
       currentOperation = ++operation.current;
-    setRemoval(entry);
+    setRemoval({ items, chosen });
     setRemovalPlan(null);
     setRemovalError("");
     pending.current = true;
@@ -1873,7 +1926,10 @@ export default function Launchpad({
     setBusy("removal-preview");
     try {
       const next = await post<RemovalPlan>("/launchpad/removal-preview", {
-        path: entry.path,
+        // Older panels only accept `path`, so a single file keeps using it.
+        ...(items.length === 1
+          ? { path: items[0].path }
+          : { paths: items.map((item) => item.path) }),
         type,
         target,
       });
@@ -1950,8 +2006,18 @@ export default function Launchpad({
         inventoryCache.current.set(next.key, next);
         setInventory(next);
       }
+      if (removal.chosen || removal.items.length > 1)
+        setContentSelection((selected) => {
+          const paths = new Set(selected.paths);
+          for (const path of removedPaths) paths.delete(path);
+          return { ...selected, paths };
+        });
       reloadContent();
-      notify(`${removal.title || removal.name} moved to Recycle Bin.`);
+      notify(
+        removal.items.length === 1
+          ? `${removal.items[0].title || removal.items[0].name} moved to Recycle Bin.`
+          : `${pluralName(removal.items.length)} moved to Recycle Bin.`,
+      );
     } catch (cause) {
       if (
         currentSession === session.current &&
@@ -1986,7 +2052,7 @@ export default function Launchpad({
   async function preview(event: FormEvent) {
     event.preventDefault();
     if (selection?.bulk) {
-      await reviewAllUpdates();
+      await reviewUpdates(selection.updates ?? [], selection.chosen);
       return;
     }
     if (plan || !selection || !versionId || pending.current) return;
@@ -2073,6 +2139,7 @@ export default function Launchpad({
         ),
       );
       setJobError("");
+      if (selection?.bulk) clearChosen();
       setSelection(null);
       setPlan(null);
       if (["completed", "failed"].includes(next.status)) void reconcileJob();
@@ -2134,20 +2201,24 @@ export default function Launchpad({
       }
     }
   }
-  async function reviewAllUpdates() {
+  function reviewAllUpdates() {
+    return reviewUpdates(availableUpdates.slice(0, maxBulkUpdates));
+  }
+  async function reviewUpdates(updates: InstalledItem[], chosen = false) {
     if (pending.current || reviewBlock || type === "modpack") return;
-    const updates = availableUpdates.slice(0, 50);
-    if (!updates.length) return;
+    if (!updates.length || updates.length > maxBulkUpdates) return;
     const currentSession = session.current,
       currentOperation = ++operation.current;
     setSelection({
       project: {
         id: "updates",
         platform: "",
-        title: `Update ${updates.length} installed items`,
+        title: `Update ${updates.length} ${chosen ? "selected" : "installed"} ${updates.length === 1 ? "item" : "items"}`,
         description: "",
       },
       bulk: true,
+      updates,
+      chosen,
     });
     setTargetVersion(contentGameVersion);
     setTargetLoader(contentLoader);
@@ -2271,53 +2342,108 @@ export default function Launchpad({
       }
     }
   }
+  /** Renames one installed file to enable or disable it, then shows the result. */
+  async function changeActive(
+    entry: InstalledItem,
+    active: boolean,
+    currentSession: number,
+  ) {
+    const result = await post<{
+      path: string;
+      active: boolean;
+      modifiedAt: string;
+      addedAt: string;
+    }>("/launchpad/active", {
+      path: entry.path,
+      active,
+      ...(target ? { type, target } : {}),
+    });
+    if (currentSession !== session.current) return false;
+    const previous = inventoryCache.current.get(contentKey);
+    if (previous?.api === api) {
+      const next = {
+        ...previous,
+        result: {
+          ...previous.result,
+          items: previous.result.items.map((item) =>
+            item.path === entry.path
+              ? {
+                  ...item,
+                  ...result,
+                  name: result.path.split("/").at(-1) || item.name,
+                }
+              : item,
+          ),
+        },
+      };
+      inventoryCache.current.set(contentKey, next);
+      if (inventoryRef.current?.key === contentKey) {
+        scanEpoch.current++;
+        inventoryRef.current = next;
+        setInventory(next);
+      }
+    }
+    // The file was renamed, so a checked row keeps its check under its new path.
+    if (result.path !== entry.path)
+      setContentSelection((selected) => {
+        if (!selected.paths.has(entry.path)) return selected;
+        const paths = new Set(selected.paths);
+        paths.delete(entry.path);
+        paths.add(result.path);
+        return { ...selected, paths };
+      });
+    return true;
+  }
   async function setModActive(entry: InstalledItem, active: boolean) {
     if (pending.current || !canInstall || !hasActive) return;
     const currentSession = session.current;
     pending.current = true;
     setBusy("active");
     try {
-      const result = await post<{
-        path: string;
-        active: boolean;
-        modifiedAt: string;
-        addedAt: string;
-      }>("/launchpad/active", {
-        path: entry.path,
-        active,
-        ...(target ? { type, target } : {}),
-      });
-      if (currentSession !== session.current) return;
-      const previous = inventoryCache.current.get(contentKey);
-      if (previous?.api === api) {
-        const next = {
-          ...previous,
-          result: {
-            ...previous.result,
-            items: previous.result.items.map((item) =>
-              item.path === entry.path
-                ? {
-                    ...item,
-                    ...result,
-                    name: result.path.split("/").at(-1) || item.name,
-                  }
-                : item,
-            ),
-          },
-        };
-        inventoryCache.current.set(contentKey, next);
-        if (inventoryRef.current?.key === contentKey) {
-          scanEpoch.current++;
-          inventoryRef.current = next;
-          setInventory(next);
-        }
-      }
+      if (!(await changeActive(entry, active, currentSession))) return;
       reloadContent();
       notify(
         `${entry.title || entry.name} ${active ? "enabled" : "disabled"}.`,
       );
     } catch (cause) {
       if (currentSession === session.current) notify(messageOf(cause), true);
+    } finally {
+      if (currentSession === session.current) {
+        pending.current = false;
+        setBusy(null);
+      }
+    }
+  }
+  /** Enables or disables every checked file, one at a time, and keeps them checked. */
+  async function setSelectedActive(entries: InstalledItem[], active: boolean) {
+    if (pending.current || !canInstall || !hasActive) return;
+    const changing = entries.filter(
+      (entry) => (entry.active !== false) !== active,
+    );
+    if (!changing.length) return;
+    const currentSession = session.current;
+    pending.current = true;
+    setBusy("active");
+    let changed = 0;
+    const failures: string[] = [];
+    try {
+      for (const entry of changing) {
+        try {
+          if (!(await changeActive(entry, active, currentSession))) return;
+          changed++;
+        } catch (cause) {
+          if (currentSession !== session.current) return;
+          failures.push(`${entry.title || entry.name}: ${messageOf(cause)}`);
+        }
+      }
+      reloadContent();
+      const verb = active ? "enabled" : "disabled";
+      notify(
+        failures.length
+          ? `${changed ? `${pluralName(changed)} ${verb}. ` : ""}${failures.length === 1 ? `${failures[0]}` : `${failures.length} could not be ${verb}. ${failures[0]}`}`
+          : `${pluralName(changed)} ${verb}.`,
+        failures.length > 0,
+      );
     } finally {
       if (currentSession === session.current) {
         pending.current = false;
@@ -2511,6 +2637,66 @@ export default function Launchpad({
             ? otherModIndex.projects.get(`${project.platform}:${project.id}`)
             : undefined,
       }));
+  const canChoose = installedOnly && type !== "modpack" && allowChanges;
+  const visibleChoosable = canChoose
+    ? visibleProjects.flatMap(({ entry }) =>
+        entry && !pendingPaths.has(entry.path) ? [entry.path] : [],
+      )
+    : [];
+  const visibleChosenCount = visibleChoosable.filter((path) =>
+    selectedPaths.has(path),
+  ).length;
+  const allVisibleChosen =
+    visibleChoosable.length > 0 &&
+    visibleChosenCount === visibleChoosable.length;
+  const selectedAllDisabled =
+    selectedItems.length > 0 &&
+    selectedItems.every((item) => item.active === false);
+  const pluralName = (count: number) =>
+    `${count} ${contentName}${count === 1 ? "" : "s"}`;
+  const updateSelectedBlock =
+    reviewBlock ||
+    (busy || !updateFiltersReady
+      ? "Wait for Launchpad to finish checking for updates."
+      : !selectedUpdates.length
+        ? "None of the selected items has an update."
+        : selectedUpdates.length > maxBulkUpdates
+          ? `Select at most ${maxBulkUpdates} updates at a time.`
+          : "");
+  const activeSelectedBlock =
+    fileChangeBlock ||
+    reviewBlock ||
+    (busy ? "Wait for the current Launchpad action to finish." : "");
+  const removeSelectedBlock =
+    reviewBlock ||
+    (!canReviewRemoval
+      ? "Stop the server in Console before removing files."
+      : busy
+        ? "Wait for the current Launchpad action to finish."
+        : selectedItems.length > 1 && config?.bulkRemoval !== true
+          ? "This panel can remove one item at a time. Update the panel to remove several together."
+          : selectedItems.length > maxBulkRemovals
+            ? `Select at most ${maxBulkRemovals} items to remove at a time.`
+            : "");
+  const removalCount = removal?.items.length ?? 0;
+  // Dependents listed by a blocked batch review that this page knows about.
+  const dependentsToAdd = removalPlan?.blocked
+    ? removalPlan.dependents.flatMap(({ path }) => {
+        const item = installed?.items.find((value) => value.path === path);
+        return item &&
+          !pendingPaths.has(path) &&
+          !removal?.items.some((value) => value.path === path)
+          ? [item]
+          : [];
+      })
+    : [];
+  function toggleVisibleChosen() {
+    setChosen((paths) => {
+      for (const path of visibleChoosable)
+        if (allVisibleChosen) paths.delete(path);
+        else paths.add(path);
+    });
+  }
   function manageOtherMod(project: Project, hashes: Set<string>) {
     changeTab(otherModTarget === "server" ? "mod" : "automodpack");
     setInstalledOnly(true);
@@ -3394,14 +3580,86 @@ export default function Launchpad({
               />
             )}
             {(listedGameVersion || listedLoader || installedOnly) && (
-              <div className="launchpad-result-count">
-                {[
-                  listedGameVersion && `Minecraft ${listedGameVersion}`,
-                  listedLoader && loaderName(listedLoader),
-                  installedOnly && "Updates always appear first.",
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
+              <div
+                className={`launchpad-result-count${canChoose ? " launchpad-result-count-selectable" : ""}`}
+              >
+                <span>
+                  {[
+                    listedGameVersion && `Minecraft ${listedGameVersion}`,
+                    listedLoader && loaderName(listedLoader),
+                    installedOnly && "Updates always appear first.",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+                {canChoose && (
+                  <div
+                    className="launchpad-selection-bar"
+                    role="group"
+                    aria-label={`Selected ${contentLabel.toLowerCase()}`}
+                    aria-hidden={selectedItems.length ? undefined : true}
+                    style={{
+                      visibility: selectedItems.length ? "visible" : "hidden",
+                    }}
+                  >
+                    <div
+                      className="launchpad-selection-summary"
+                      aria-live="polite"
+                    >
+                      <strong>{selectedItems.length} selected</strong>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={Boolean(busy)}
+                      onClick={clearChosen}
+                    >
+                      Clear
+                    </button>
+                    {hasActive && (
+                      <button
+                        type="button"
+                        className="btn small"
+                        disabled={Boolean(activeSelectedBlock)}
+                        title={activeSelectedBlock || undefined}
+                        onClick={() =>
+                          void setSelectedActive(
+                            selectedItems,
+                            selectedAllDisabled,
+                          )
+                        }
+                      >
+                        {selectedAllDisabled ? (
+                          <Power size={14} />
+                        ) : (
+                          <PowerOff size={14} />
+                        )}
+                        {selectedAllDisabled ? "Enable" : "Disable"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn danger small"
+                      disabled={Boolean(removeSelectedBlock)}
+                      title={removeSelectedBlock || undefined}
+                      onClick={() => void reviewRemoval(selectedItems, true)}
+                    >
+                      <Trash2 size={14} /> Remove
+                    </button>
+                    <button
+                      type="button"
+                      className="btn primary small"
+                      disabled={Boolean(updateSelectedBlock)}
+                      title={updateSelectedBlock || undefined}
+                      onClick={() => void reviewUpdates(selectedUpdates, true)}
+                    >
+                      <RefreshCw size={14} />
+                      {selectedUpdates.length
+                        ? `Update ${selectedUpdates.length}`
+                        : "Update"}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             <div
@@ -3423,7 +3681,32 @@ export default function Launchpad({
                     : "Sort catalog content columns"
                 }
               >
-                {columnHeading("name", "Name", "name")}
+                {canChoose ? (
+                  <span className="launchpad-column-name launchpad-selection-name">
+                    <input
+                      className="launchpad-select"
+                      type="checkbox"
+                      aria-label="Select all items on this page"
+                      title="Select all items on this page"
+                      checked={allVisibleChosen}
+                      aria-checked={
+                        visibleChosenCount > 0 && !allVisibleChosen
+                          ? "mixed"
+                          : allVisibleChosen
+                      }
+                      ref={(input) => {
+                        if (input)
+                          input.indeterminate =
+                            visibleChosenCount > 0 && !allVisibleChosen;
+                      }}
+                      disabled={!visibleChoosable.length}
+                      onChange={toggleVisibleChosen}
+                    />
+                    {columnHeading("name", "Name", "name")}
+                  </span>
+                ) : (
+                  columnHeading("name", "Name", "name")
+                )}
                 <span className="launchpad-column-action">Action</span>
                 {columnHeading("author", "Author", "author")}
                 {hasActive && columnHeading("active", "Active", "active")}
@@ -3443,11 +3726,34 @@ export default function Launchpad({
               </div>
               {visibleProjects.map(({ project, entry, otherHashes }) => (
                 <article
-                  className="panel launchpad-project launchpad-installed-row"
+                  className={`panel launchpad-project launchpad-installed-row${entry && selectedPaths.has(entry.path) ? " launchpad-row-selected" : ""}`}
                   key={entry?.path ?? `${project.platform}:${project.id}`}
                   aria-label={project.title}
                 >
                   <div className="launchpad-project-main">
+                    {canChoose && (
+                      <input
+                        className="launchpad-select"
+                        type="checkbox"
+                        aria-label={`Select ${project.title}`}
+                        title={
+                          entry && pendingPaths.has(entry.path)
+                            ? "This file is being refreshed"
+                            : `Select ${project.title}`
+                        }
+                        checked={Boolean(
+                          entry && selectedPaths.has(entry.path),
+                        )}
+                        disabled={!entry || pendingPaths.has(entry.path)}
+                        onChange={() =>
+                          entry &&
+                          setChosen((paths) => {
+                            if (paths.has(entry.path)) paths.delete(entry.path);
+                            else paths.add(entry.path);
+                          })
+                        }
+                      />
+                    )}
                     <ProjectIcon url={project.iconUrl} />
                     <div className="launchpad-project-body">
                       <div className="launchpad-project-title">
@@ -3654,7 +3960,7 @@ export default function Launchpad({
                             Boolean(busy) ||
                             pendingPaths.has(entry.path)
                           }
-                          onClick={() => void reviewRemoval(entry)}
+                          onClick={() => void reviewRemoval([entry])}
                         >
                           <Trash2 size={14} /> Remove
                         </button>
@@ -3755,8 +4061,12 @@ export default function Launchpad({
           {!plan && selection?.bulk ? (
             <p role="status">
               {busy
-                ? "Preparing all updates for one installation…"
-                : "Review all available updates together."}
+                ? selection.chosen
+                  ? "Preparing the selected updates for one installation…"
+                  : "Preparing all updates for one installation…"
+                : selection.chosen
+                  ? "Review the selected updates together."
+                  : "Review all available updates together."}
             </p>
           ) : !plan ? (
             <>
@@ -4241,13 +4551,19 @@ export default function Launchpad({
             ? removalPlan.dependents.length
               ? "Mod removal blocked"
               : "Dependency check incomplete"
-            : `Remove ${contentName}`}
+            : removalCount > 1
+              ? `Remove ${pluralName(removalCount)}`
+              : `Remove ${contentName}`}
         </h2>
-        <p className="management-dialog-description">
-          <strong>
-            {removalPlan?.title || removal?.title || removal?.name}
-          </strong>
-        </p>
+        {removalCount === 1 && (
+          <p className="management-dialog-description">
+            <strong>
+              {removalPlan?.title ||
+                removal?.items[0].title ||
+                removal?.items[0].name}
+            </strong>
+          </p>
+        )}
         {busy === "removal-preview" && (
           <p className="management-dialog-description" role="status">
             {type === "mod"
@@ -4267,8 +4583,19 @@ export default function Launchpad({
             </ul>
             {removalPlan.dependents.length > 0 && (
               <div className="launchpad-removal-dependencies">
-                <p>Remove these dependent mods first:</p>
-                <ul aria-label="Mods requiring this mod" tabIndex={0}>
+                <p>
+                  {removalCount > 1
+                    ? "These mods still need something you selected. Select them too, or keep the mods they need:"
+                    : "Remove these dependent mods first:"}
+                </p>
+                <ul
+                  aria-label={
+                    removalCount > 1
+                      ? "Mods requiring the selected mods"
+                      : "Mods requiring this mod"
+                  }
+                  tabIndex={0}
+                >
                   {removalPlan.dependents.map((item) => (
                     <li key={item.path}>
                       <strong>{item.title}</strong>
@@ -4305,8 +4632,9 @@ export default function Launchpad({
             )}
             {!removalPlan.blocked && (
               <p className="management-dialog-description">
-                This file will move to Recycle Bin, where you can restore it.
-                Other files will stay installed.
+                {removalPlan.files.length > 1
+                  ? `These ${removalPlan.files.length} files will move to Recycle Bin, where you can restore them. Other files will stay installed.`
+                  : "This file will move to Recycle Bin, where you can restore it. Other files will stay installed."}
               </p>
             )}
             {removalPlan.requiresAcknowledgement && !removalPlan.blocked && (
@@ -4319,7 +4647,9 @@ export default function Launchpad({
                   }
                   disabled={Boolean(busy)}
                 />
-                I understand that unreadable dependencies may require this file.
+                {removalPlan.files.length > 1
+                  ? "I understand that unreadable dependencies may require these files."
+                  : "I understand that unreadable dependencies may require this file."}
               </label>
             )}
             {removalPlan.blocked && (
@@ -4379,14 +4709,38 @@ export default function Launchpad({
               ) : (
                 <Trash2 size={15} />
               )}
-              {busy === "remove" ? "Removing…" : `Remove ${contentName}`}
+              {busy === "remove"
+                ? "Removing…"
+                : removalPlan.files.length > 1
+                  ? `Remove ${pluralName(removalPlan.files.length)}`
+                  : `Remove ${contentName}`}
+            </button>
+          ) : removalPlan?.blocked &&
+            removal?.chosen &&
+            dependentsToAdd.length > 0 &&
+            removalCount + dependentsToAdd.length <= maxBulkRemovals ? (
+            <button
+              type="button"
+              className="btn"
+              disabled={Boolean(busy) || !canReviewRemoval}
+              onClick={() => {
+                setChosen((paths) => {
+                  for (const item of dependentsToAdd) paths.add(item.path);
+                });
+                void reviewRemoval(
+                  [...removal.items, ...dependentsToAdd],
+                  true,
+                );
+              }}
+            >
+              Select them too
             </button>
           ) : removalError && removal ? (
             <button
               type="button"
               className="btn"
               disabled={Boolean(busy) || !canReviewRemoval}
-              onClick={() => void reviewRemoval(removal)}
+              onClick={() => void reviewRemoval(removal.items, removal.chosen)}
             >
               Try again
             </button>
