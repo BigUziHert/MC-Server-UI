@@ -170,6 +170,11 @@
   color: var(--text);
   font-size: 12px;
 }
+.launchpad-selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .launchpad-selection-bar .btn.small {
   min-height: 32px;
   padding: 6px 10px;
@@ -973,5 +978,35 @@
   }
   .launchpad-dialog .management-dialog-actions {
     flex-wrap: wrap;
+  }
+}
+@media (max-width: 600px) {
+  /* The count sits on its own line; every action shares the row below. */
+  .launchpad-selection-bar {
+    flex: 1 1 100%;
+    gap: 8px;
+  }
+  .launchpad-selection-summary {
+    flex: 1 1 100%;
+  }
+  .launchpad-selection-actions {
+    display: grid;
+    flex: 1 1 100%;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+    gap: 6px;
+  }
+  .launchpad-selection-bar .btn.small {
+    justify-content: center;
+    gap: 5px;
+    min-width: 0;
+    padding: 6px 4px;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 360px) {
+  /* Small phones keep every label readable by dropping the icons. */
+  .launchpad-selection-bar .btn.small svg {
+    display: none;
   }
 }

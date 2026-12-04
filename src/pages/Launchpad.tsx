@@ -2567,8 +2567,6 @@ export default function Launchpad({
   const updateFiltersReady = Boolean(
     contentGameVersion && (!needsLoader || contentLoader),
   );
-  const listedGameVersion = installedOnly ? contentGameVersion : gameVersion;
-  const listedLoader = installedOnly ? contentLoader : catalogLoader;
   const unavailableUpdates = updateFiltersReady
     ? entries.filter(
         (item) =>
@@ -3579,35 +3577,24 @@ export default function Launchpad({
                 onRetry={reloadContent}
               />
             )}
-            {(listedGameVersion || listedLoader || installedOnly) && (
-              <div
-                className={`launchpad-result-count${canChoose ? " launchpad-result-count-selectable" : ""}`}
-              >
-                <span>
-                  {[
-                    listedGameVersion && `Minecraft ${listedGameVersion}`,
-                    listedLoader && loaderName(listedLoader),
-                    installedOnly && "Updates always appear first.",
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
-                {canChoose && (
+            {canChoose && (
+              <div className="launchpad-result-count launchpad-result-count-selectable">
+                <div
+                  className="launchpad-selection-bar"
+                  role="group"
+                  aria-label={`Selected ${contentLabel.toLowerCase()}`}
+                  aria-hidden={selectedItems.length ? undefined : true}
+                  style={{
+                    visibility: selectedItems.length ? "visible" : "hidden",
+                  }}
+                >
                   <div
-                    className="launchpad-selection-bar"
-                    role="group"
-                    aria-label={`Selected ${contentLabel.toLowerCase()}`}
-                    aria-hidden={selectedItems.length ? undefined : true}
-                    style={{
-                      visibility: selectedItems.length ? "visible" : "hidden",
-                    }}
+                    className="launchpad-selection-summary"
+                    aria-live="polite"
                   >
-                    <div
-                      className="launchpad-selection-summary"
-                      aria-live="polite"
-                    >
-                      <strong>{selectedItems.length} selected</strong>
-                    </div>
+                    <strong>{selectedItems.length} selected</strong>
+                  </div>
+                  <div className="launchpad-selection-actions">
                     <button
                       type="button"
                       className="btn small"
@@ -3659,7 +3646,7 @@ export default function Launchpad({
                         : "Update"}
                     </button>
                   </div>
-                )}
+                </div>
               </div>
             )}
             <div
