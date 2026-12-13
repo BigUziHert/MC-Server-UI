@@ -2124,6 +2124,7 @@ test("modpack installation waits for the requested backup and stops on backup fa
 test("checked installed mods can be updated, disabled and removed together", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
   await catalog(page);
   // Registered later, so this config (with batch removal) takes precedence.
   await page.route(/\/api\/launchpad(?:\?.*)?$/, (route) =>
@@ -2203,7 +2204,9 @@ test("checked installed mods can be updated, disabled and removed together", asy
 
   await page.goto("/#launchpad");
   await page.getByRole("switch", { name: "Show installed content" }).check();
-  const bar = page.getByRole("group", { name: "Selected mods" });
+  const bar = page
+    .getByRole("group", { name: "Launchpad top controls" })
+    .getByRole("group", { name: "Selected mods" });
   await expect(page.getByRole("article", { name: "Gamma" })).toBeVisible();
   await expect(bar).toBeHidden();
 
@@ -2211,7 +2214,8 @@ test("checked installed mods can be updated, disabled and removed together", asy
     name: "Select all items on this page",
   });
   await all.check();
-  await expect(bar.getByText("3 selected", { exact: true })).toBeVisible();
+  const count = bar.getByRole("strong");
+  await expect(count).toHaveText("3 selected");
   await all.uncheck();
   await expect(bar).toBeHidden();
 
@@ -2222,7 +2226,7 @@ test("checked installed mods can be updated, disabled and removed together", asy
     .getByRole("checkbox", { name: "Select Gamma", exact: true })
     .check();
   await expect(all).toHaveAttribute("aria-checked", "mixed");
-  await expect(bar.getByText("2 selected", { exact: true })).toBeVisible();
+  await expect(count).toHaveText("2 selected");
 
   // Only checked rows with an update are reviewed.
   await bar.getByRole("button", { name: "Update 1", exact: true }).click();
@@ -2243,7 +2247,7 @@ test("checked installed mods can be updated, disabled and removed together", asy
     { path: "mods/Alpha.jar", active: false },
     { path: "mods/Gamma.jar", active: false },
   ]);
-  await expect(bar.getByText("2 selected", { exact: true })).toBeVisible();
+  await expect(count).toHaveText("2 selected");
   await bar.getByRole("button", { name: "Enable", exact: true }).click();
   await expect(
     bar.getByRole("button", { name: "Disable", exact: true }),

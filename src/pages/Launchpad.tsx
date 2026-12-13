@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type ReactNode,
 } from "react";
 import {
   AlertCircle,
@@ -14,6 +15,7 @@ import {
   ArrowDown,
   ArrowUpDown,
   Check,
+  ChevronDown,
   Download,
   FileCode2,
   Info,
@@ -672,6 +674,65 @@ export function ProjectIcon({ url }: { url?: string | null }) {
         <Package size={29} aria-hidden="true" />
       )}
     </span>
+  );
+}
+
+function SelectionActions({
+  count,
+  label,
+  bottom,
+  children,
+}: {
+  count: number;
+  label: string;
+  bottom: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const group = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const id = bottom ? "launchpad-bottom-selection" : "launchpad-selection";
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (!group.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open]);
+  function close() {
+    if (!open) return;
+    setOpen(false);
+    trigger.current?.focus();
+  }
+  return (
+    <div
+      className="launchpad-selection-bar"
+      ref={group}
+      role="group"
+      aria-label={`Selected ${label.toLowerCase()}`}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") close();
+      }}
+    >
+      <strong className="launchpad-selection-summary">{count} selected</strong>
+      <button
+        type="button"
+        className="btn primary launchpad-selection-toggle"
+        ref={trigger}
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen(!open)}
+      >
+        {count} selected <ChevronDown size={15} />
+      </button>
+      <div id={id} className="launchpad-selection-actions" onClick={close}>
+        {children}
+      </div>
+    </div>
   );
 }
 
@@ -2752,14 +2813,99 @@ export default function Launchpad({
     );
   }
 
+  function bulkActions(bottom: boolean) {
+    if (selectedItems.length > 0) {
+      return (
+        <SelectionActions
+          count={selectedItems.length}
+          label={contentLabel}
+          bottom={bottom}
+        >
+          <button
+            type="button"
+            className="btn small"
+            disabled={Boolean(busy)}
+            onClick={clearChosen}
+          >
+            Clear
+          </button>
+          {hasActive && (
+            <button
+              type="button"
+              className="btn small"
+              disabled={Boolean(activeSelectedBlock)}
+              title={activeSelectedBlock || undefined}
+              onClick={() =>
+                void setSelectedActive(selectedItems, selectedAllDisabled)
+              }
+            >
+              {selectedAllDisabled ? (
+                <Power size={14} />
+              ) : (
+                <PowerOff size={14} />
+              )}
+              {selectedAllDisabled ? "Enable" : "Disable"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn danger small"
+            disabled={Boolean(removeSelectedBlock)}
+            title={removeSelectedBlock || undefined}
+            onClick={() => void reviewRemoval(selectedItems, true)}
+          >
+            <Trash2 size={14} /> Remove
+          </button>
+          <button
+            type="button"
+            className="btn primary small"
+            disabled={Boolean(updateSelectedBlock)}
+            title={updateSelectedBlock || undefined}
+            onClick={() => void reviewUpdates(selectedUpdates, true)}
+          >
+            <RefreshCw size={14} />
+            {selectedUpdates.length
+              ? `Update ${selectedUpdates.length}`
+              : "Update"}
+          </button>
+        </SelectionActions>
+      );
+    }
+    const limited = availableUpdates.length > maxBulkUpdates;
+    const updateLabel = limited
+      ? `Update first ${maxBulkUpdates}`
+      : "Update all";
+    const availableLabel = limited
+      ? ` (${availableUpdates.length} available)`
+      : "";
+    return (
+      <button
+        className="btn primary"
+        aria-label={`${updateLabel}${availableLabel}${bottom ? " from bottom toolbar" : ""}`}
+        title={limited ? updateLabel + availableLabel : undefined}
+        disabled={
+          Boolean(reviewBlock) ||
+          Boolean(busy) ||
+          !updateFiltersReady ||
+          !installed?.items.some((item) => item.update)
+        }
+        onClick={() => void reviewAllUpdates()}
+      >
+        <RefreshCw size={15} />
+        <span>
+          {updateLabel}
+          {limited && (
+            <span className="launchpad-available-count">{availableLabel}</span>
+          )}
+        </span>
+      </button>
+    );
+  }
+
   function toolbar(bottom = false) {
     const sortId = bottom
       ? "launchpad-bottom-installed-sort"
       : "launchpad-installed-sort";
-    const updateLabel =
-      availableUpdates.length > 50
-        ? `Update first 50 (${availableUpdates.length} available)`
-        : "Update all";
     return (
       <div
         className={`panel launchpad-toolbar${bottom ? " launchpad-toolbar-bottom launchpad-pagination-footer" : ""}`}
@@ -2882,24 +3028,15 @@ export default function Launchpad({
               />
             )}
         </div>
-        <div className="launchpad-toolbar-actions">
-          {installedOnly && type !== "modpack" && allowChanges && (
-            <button
-              className="btn primary"
-              aria-label={
-                bottom ? `${updateLabel} from bottom toolbar` : undefined
-              }
-              disabled={
-                Boolean(reviewBlock) ||
-                Boolean(busy) ||
-                !updateFiltersReady ||
-                !installed?.items.some((item) => item.update)
-              }
-              onClick={() => void reviewAllUpdates()}
-            >
-              <RefreshCw size={15} /> {updateLabel}
-            </button>
+        <div
+          className={`launchpad-toolbar-actions${canChoose ? " selectable" : ""}`}
+        >
+          {canChoose && !bottom && (
+            <span className="launchpad-sr-only" aria-live="polite">
+              {selectedItems.length} selected
+            </span>
           )}
+          {canChoose && bulkActions(bottom)}
           <Switch
             label="Installed only"
             aria-label={
@@ -3265,6 +3402,15 @@ export default function Launchpad({
           ))}
         </div>
       )}
+      {checkingForUpdates && (
+        <div
+          className="launchpad-sr-only"
+          role="status"
+          aria-label="Installed content refresh"
+        >
+          {checkStatus}
+        </div>
+      )}
       {toolbar()}
       {job && (
         <div
@@ -3437,15 +3583,6 @@ export default function Launchpad({
           )}
         </div>
       )}
-      {checkingForUpdates && (
-        <div
-          className="launchpad-sr-only"
-          role="status"
-          aria-label="Installed content refresh"
-        >
-          {checkStatus}
-        </div>
-      )}
       {scanError && installedOnly && installed && (
         <div className="launchpad-error" role="alert">
           <AlertCircle size={16} />
@@ -3576,78 +3713,6 @@ export default function Launchpad({
                 message={failed}
                 onRetry={reloadContent}
               />
-            )}
-            {canChoose && (
-              <div className="launchpad-result-count launchpad-result-count-selectable">
-                <div
-                  className="launchpad-selection-bar"
-                  role="group"
-                  aria-label={`Selected ${contentLabel.toLowerCase()}`}
-                  aria-hidden={selectedItems.length ? undefined : true}
-                  style={{
-                    visibility: selectedItems.length ? "visible" : "hidden",
-                  }}
-                >
-                  <div
-                    className="launchpad-selection-summary"
-                    aria-live="polite"
-                  >
-                    <strong>{selectedItems.length} selected</strong>
-                  </div>
-                  <div className="launchpad-selection-actions">
-                    <button
-                      type="button"
-                      className="btn small"
-                      disabled={Boolean(busy)}
-                      onClick={clearChosen}
-                    >
-                      Clear
-                    </button>
-                    {hasActive && (
-                      <button
-                        type="button"
-                        className="btn small"
-                        disabled={Boolean(activeSelectedBlock)}
-                        title={activeSelectedBlock || undefined}
-                        onClick={() =>
-                          void setSelectedActive(
-                            selectedItems,
-                            selectedAllDisabled,
-                          )
-                        }
-                      >
-                        {selectedAllDisabled ? (
-                          <Power size={14} />
-                        ) : (
-                          <PowerOff size={14} />
-                        )}
-                        {selectedAllDisabled ? "Enable" : "Disable"}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn danger small"
-                      disabled={Boolean(removeSelectedBlock)}
-                      title={removeSelectedBlock || undefined}
-                      onClick={() => void reviewRemoval(selectedItems, true)}
-                    >
-                      <Trash2 size={14} /> Remove
-                    </button>
-                    <button
-                      type="button"
-                      className="btn primary small"
-                      disabled={Boolean(updateSelectedBlock)}
-                      title={updateSelectedBlock || undefined}
-                      onClick={() => void reviewUpdates(selectedUpdates, true)}
-                    >
-                      <RefreshCw size={14} />
-                      {selectedUpdates.length
-                        ? `Update ${selectedUpdates.length}`
-                        : "Update"}
-                    </button>
-                  </div>
-                </div>
-              </div>
             )}
             <div
               className={`launchpad-installed-list${hasActive ? " has-active" : ""}`}

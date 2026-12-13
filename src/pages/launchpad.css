@@ -27,6 +27,7 @@
 .launchpad-tabs {
   display: flex;
   gap: 7px;
+  overflow-x: auto;
   padding: 0 4px;
   border-bottom: 1px solid var(--border);
 }
@@ -46,6 +47,9 @@
   color: var(--accent);
   border-color: var(--accent);
   background: #ffd00005;
+}
+.launchpad-tabs button:focus-visible {
+  outline-offset: -3px;
 }
 .launchpad-automodpack-selector {
   display: flex;
@@ -75,6 +79,11 @@
 }
 .launchpad-toolbar.panel {
   overflow: visible;
+}
+/* Keep the controls close to the table without crowding intervening notices. */
+.launchpad-toolbar + .launchpad-results,
+.launchpad-results + .launchpad-toolbar-bottom {
+  margin-top: -8px;
 }
 .launchpad-toolbar {
   display: flex;
@@ -114,12 +123,22 @@
   white-space: nowrap;
   font-size: 12px;
 }
+/* Size the action slot independently of the selection to avoid wrapping
+   the toolbar when the buttons change. */
+.launchpad-toolbar-actions.selectable {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  justify-items: end;
+  flex: 1 1 300px;
+  margin-left: 0;
+}
 @media (min-width: 601px) and (max-width: 1250px) {
   .launchpad-toolbar {
     display: grid;
-    grid-template-columns: auto minmax(170px, 1fr);
+    grid-template-columns: auto minmax(min(280px, 40%), 1fr);
   }
-  .launchpad-toolbar-actions {
+  .launchpad-toolbar-actions:not(.selectable) {
     justify-self: end;
   }
 }
@@ -146,29 +165,19 @@
   gap: 12px;
   min-width: 0;
 }
-.launchpad-result-count {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 9px;
-  color: var(--muted);
-  font-size: 11px;
-}
-.launchpad-result-count-selectable {
-  justify-content: space-between;
-  min-height: 32px;
-}
 .launchpad-selection-bar {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-left: auto;
+  gap: 12px;
+  padding-right: 12px;
+  border-right: 1px solid var(--border);
 }
 .launchpad-selection-summary {
-  margin-right: 4px;
   color: var(--text);
-  font-size: 12px;
+}
+.btn.launchpad-selection-toggle {
+  display: none;
 }
 .launchpad-selection-actions {
   display: flex;
@@ -176,9 +185,73 @@
   gap: 8px;
 }
 .launchpad-selection-bar .btn.small {
-  min-height: 32px;
+  min-height: 35px;
   padding: 6px 10px;
   font-size: 11px;
+}
+@container (width < 630px) {
+  .launchpad-selection-bar {
+    padding-right: 0;
+    border: 0;
+  }
+  .launchpad-selection-summary,
+  .launchpad-selection-toggle[aria-expanded="false"]
+    + .launchpad-selection-actions {
+    display: none;
+  }
+  .btn.launchpad-selection-toggle {
+    display: inline-flex;
+  }
+  .launchpad-selection-actions {
+    position: absolute;
+    z-index: 15;
+    left: 0;
+    top: calc(100% + 8px);
+    display: grid;
+    width: 150px;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel);
+    box-shadow: 0 12px 32px #0006;
+  }
+  .launchpad-toolbar-bottom .launchpad-selection-actions {
+    top: auto;
+    bottom: calc(100% + 8px);
+  }
+}
+@container (width < 420px) {
+  .launchpad-available-count {
+    display: none;
+  }
+}
+@container (width < 305px) {
+  .launchpad-toolbar-actions > .btn.primary,
+  .btn.launchpad-selection-toggle {
+    min-height: 35px;
+    padding-inline: 6px;
+    gap: 3px;
+  }
+  .launchpad-toolbar-actions > .btn.primary svg {
+    display: none;
+  }
+  .launchpad-toolbar-actions > .shared-switch {
+    gap: 5px;
+    font-size: 11px;
+  }
+}
+@container (width < 255px) {
+  .launchpad-toolbar-actions > .btn.primary,
+  .launchpad-selection-bar {
+    grid-column: 1 / -1;
+  }
+  .launchpad-toolbar-actions > .shared-switch {
+    grid-column: 2;
+  }
+  .launchpad-selection-actions {
+    left: auto;
+    right: 0;
+  }
 }
 .launchpad-selection-name {
   display: flex;
@@ -980,33 +1053,16 @@
     flex-wrap: wrap;
   }
 }
-@media (max-width: 600px) {
-  /* The count sits on its own line; every action shares the row below. */
-  .launchpad-selection-bar {
-    flex: 1 1 100%;
+@media (max-width: 1250px) {
+  .launchpad-toolbar-actions.selectable {
     gap: 8px;
   }
-  .launchpad-selection-summary {
-    flex: 1 1 100%;
-  }
-  .launchpad-selection-actions {
-    display: grid;
-    flex: 1 1 100%;
-    grid-auto-columns: minmax(0, 1fr);
-    grid-auto-flow: column;
-    gap: 6px;
-  }
-  .launchpad-selection-bar .btn.small {
-    justify-content: center;
-    gap: 5px;
-    min-width: 0;
-    padding: 6px 4px;
-    white-space: nowrap;
-  }
 }
-@media (max-width: 360px) {
-  /* Small phones keep every label readable by dropping the icons. */
-  .launchpad-selection-bar .btn.small svg {
+@media (max-width: 410px) {
+  .launchpad-tabs svg {
     display: none;
+  }
+  .launchpad-toolbar .pagination > div {
+    gap: 6px;
   }
 }

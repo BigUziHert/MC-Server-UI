@@ -1890,6 +1890,79 @@ test("the complete bottom toolbar shares search, sort and installed state with t
   ).toHaveCount(0);
 });
 
+test("selection replaces Update all in both toolbars without moving the installed list", async ({
+  page,
+}, testInfo) => {
+  await catalog(page);
+  await page.route("**/api/launchpad/installed?**", (route) =>
+    route.fulfill({
+      json: {
+        items: [installed("Alpha", true, true), installed("Beta")],
+        warnings: [],
+      },
+    }),
+  );
+  await page.goto("/#launchpad");
+  await page.getByRole("switch", { name: "Show installed content" }).check();
+  const top = page.getByRole("group", { name: "Launchpad top controls" });
+  const bottom = page.getByRole("group", { name: "Launchpad bottom controls" });
+  const all = page.getByRole("button", { name: /^Update all/ });
+  const checkbox = page.getByRole("checkbox", { name: "Select Alpha" });
+  const list = page.getByRole("region", { name: "Installed content list" });
+  const listTop = () =>
+    list.evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+  await expect(checkbox).toBeVisible();
+  await page.evaluate(() => document.fonts.ready);
+
+  for (const width of [2560, 1280, 1024, 390, 320]) {
+    await page.setViewportSize({ width, height: 1000 });
+    await expect(all).toHaveCount(2);
+    const before = await listTop();
+    const gap =
+      before -
+      (await top.evaluate(
+        (el) => el.getBoundingClientRect().bottom + window.scrollY,
+      ));
+    expect(gap).toBeGreaterThanOrEqual(8);
+    expect(gap).toBeLessThanOrEqual(12);
+    await checkbox.check();
+    await expect(all).toHaveCount(0);
+    expect(await listTop()).toBe(before);
+    const selected = top.getByRole("group", { name: "Selected mods" });
+    const footer = bottom.getByRole("group", { name: "Selected mods" });
+    if (width <= 1024) {
+      const toggle = selected.getByRole("button", { name: "1 selected" });
+      await toggle.click();
+      await expect(
+        selected.getByRole("button", { name: "Disable" }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(toggle).toBeFocused();
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await toggle.click();
+      await top.getByLabel("Search Launchpad", { exact: true }).click();
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await footer.getByRole("button", { name: "1 selected" }).click();
+    } else {
+      await expect(
+        selected.getByRole("button", { name: "Update 1" }),
+      ).toBeEnabled();
+    }
+    await expect(footer.getByRole("button", { name: "Remove" })).toBeVisible();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(width);
+    await page.screenshot({
+      path: testInfo.outputPath(`selection-${width}.png`),
+      fullPage: true,
+    });
+    await footer.getByRole("button", { name: "Clear" }).click();
+    await expect(checkbox).not.toBeChecked();
+    await expect(all).toHaveCount(2);
+    expect(await listTop()).toBe(before);
+  }
+});
+
 test("top and bottom category filters have distinct panels and share selections on mobile", async ({
   page,
 }, testInfo) => {
