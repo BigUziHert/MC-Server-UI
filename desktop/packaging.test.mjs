@@ -37,10 +37,27 @@ function localImports(source, filename) {
   return imports;
 }
 
+const config = parse(
+  await fs.readFile(path.join(projectDir, "electron-builder.yml"), "utf8"),
+);
+
+test("the packaged panel can stream its frontend without temporary ASAR copies", () => {
+  for (const file of [
+    "dist/index.html",
+    "dist/favicon.svg",
+    "dist/assets/index-abc.js",
+    "dist/assets/index-abc.css",
+  ]) {
+    assert.ok(
+      config.asarUnpack?.some((pattern) =>
+        path.posix.matchesGlob(file, pattern),
+      ),
+      `${file} must stay on disk for long-running panel hosts.`,
+    );
+  }
+});
+
 test("desktop packaging includes every local runtime module dependency", async () => {
-  const config = parse(
-    await fs.readFile(path.join(projectDir, "electron-builder.yml"), "utf8"),
-  );
   assert.ok(
     Array.isArray(config.files) &&
       config.files.every((pattern) => typeof pattern === "string"),

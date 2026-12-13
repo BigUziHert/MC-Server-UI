@@ -103,6 +103,10 @@ files:
   - desktop/assets/**/*
   - package.json
 asar: true
+# Express streams these files. Keep them on disk so Electron doesn't reuse
+# temporary ASAR extractions after Windows cleans the Temp directory.
+asarUnpack:
+  - dist/**/*
 extraResources:
   - from: desktop/vendor/caddy
     to: caddy
