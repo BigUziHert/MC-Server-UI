@@ -783,7 +783,8 @@ export default function Launchpad({
       }
   >("");
   const query = typeof search === "string" ? search : search.title;
-  const filteredQuery = useDebouncedValue(query, 150);
+  const debouncedQuery = useDebouncedValue(query, 150);
+  const filteredQuery = query ? debouncedQuery : "";
   const [sort, setSort] = useState("downloads");
   const [installedSort, setInstalledSort] = useState<InstalledSort>("name");
   const [installedDirection, setInstalledDirection] =
@@ -810,7 +811,6 @@ export default function Launchpad({
   const [results, setResults] = useState<SearchResult | null>(null);
   const resultsElement = useRef<HTMLElement>(null);
   const resultsScope = useRef("");
-  const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState("");
   const loaders = loadersFor(type).filter(
     (value) =>
@@ -1398,9 +1398,24 @@ export default function Launchpad({
     categories,
   ]);
 
+  // Keep the footer and scroll position steady while a new tab has no rows.
+  useEffect(() => {
+    const element = resultsElement.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (element.getAttribute("aria-busy") === "false") {
+        element.style.setProperty(
+          "--launchpad-results-height",
+          `${entry.contentRect.height}px`,
+        );
+      }
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [config]);
+
   useEffect(() => {
     if (!config || installedOnly || !source?.available || !supported) {
-      setSearchLoading(false);
       setSearchError("");
       setResults(null);
       return;
@@ -1408,7 +1423,6 @@ export default function Launchpad({
     // Only typing waits for a pause. Paging, filter changes and refreshes can
     // start immediately, without the former unconditional 300 ms timer.
     if (query.trim() !== filteredQuery.trim()) {
-      setSearchLoading(true);
       setSearchError("");
       setResults(null);
       return;
@@ -1430,7 +1444,6 @@ export default function Launchpad({
       resultsScope.current = scope;
       setResults(null);
     }
-    setSearchLoading(true);
     setSearchError("");
     const refresh = catalogRefresh.current;
     catalogRefresh.current = false;
@@ -1447,9 +1460,6 @@ export default function Launchpad({
       })
       .catch((cause) => {
         if (!controller.signal.aborted) setSearchError(messageOf(cause));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setSearchLoading(false);
       });
     return () => {
       controller.abort();
@@ -2512,8 +2522,9 @@ export default function Launchpad({
       }
     }
   }
-  function changeType(next: ContentType) {
+  function changeType(next: ContentType, nextTarget: typeof target) {
     if (busy || selection || removal) return;
+    setTarget(nextTarget);
     setType(next);
     setCategories([]);
     setLoader((current) =>
@@ -2528,9 +2539,10 @@ export default function Launchpad({
     restoreSearchSort();
     setQuery("");
     setOffset(0);
-    if (next !== type) {
+    if (next !== type || nextTarget !== target) {
       setResults(null);
       setSearchError("");
+      setScanError("");
     }
   }
   // Typing a search shows the best matches first; clearing it restores the
@@ -2574,17 +2586,13 @@ export default function Launchpad({
     if (busy || selection || removal || !canOpenTab(next)) return;
     const nextTarget = next === "automodpack" ? "automodpack" : undefined;
     const nextType = next === "automodpack" ? (autoModpackType ?? "mod") : next;
-    setTarget(nextTarget);
-    changeType(nextType);
+    changeType(nextType, nextTarget);
   }
   function selectSupportedContent(next?: Platform) {
     if (next?.types.includes(type)) return;
     const stagedType = target && firstAutoModpackType(next);
-    if (stagedType) changeType(stagedType);
-    else {
-      setTarget(undefined);
-      changeType(next?.types[0] ?? "modpack");
-    }
+    if (stagedType) changeType(stagedType, target);
+    else changeType(next?.types[0] ?? "modpack", undefined);
   }
   const entries = (installed?.items ?? [])
     .filter((entry) =>
@@ -2620,10 +2628,13 @@ export default function Launchpad({
       setOffset(currentOffset);
   }, [installedOnly, installed, offset, currentOffset]);
   const selectedVersion = versions.find((version) => version.id === versionId);
-  const loading = installedOnly
-    ? !installed && scanLoading
-    : !results && searchLoading;
   const failed = installedOnly ? !installed && scanError : searchError;
+  // A missing response is pending even on the first render before effects run.
+  const loading =
+    !failed &&
+    (installedOnly
+      ? targetSupported && !installed
+      : Boolean(source?.available && supported && !results));
   const keySource = config?.platforms.find((item) => item.id === "curseforge");
   const updateFiltersReady = Boolean(
     contentGameVersion && (!needsLoader || contentLoader),
@@ -3059,7 +3070,7 @@ export default function Launchpad({
                 ? "Refresh bottom Launchpad and check updates"
                 : "Refresh Launchpad and check updates"
             }
-            refreshing={checkingForUpdates}
+            refreshing={checkingForUpdates || loading}
             tooltip={() =>
               refreshedTooltip(lastRefreshedAt, checkingForUpdates)
             }
@@ -3153,14 +3164,18 @@ export default function Launchpad({
         <div className="page-heading">
           <h1>Launchpad</h1>
         </div>
-        <StatePanel
-          variant={configLoading ? "loading" : "error"}
-          title={
-            configLoading ? "Loading Launchpad…" : "Unable to load Launchpad"
-          }
-          message={configError}
-          onRetry={() => void loadConfig(true)}
-        />
+        {configLoading ? (
+          <span className="launchpad-sr-only" role="status">
+            Loading Launchpad…
+          </span>
+        ) : (
+          <StatePanel
+            variant="error"
+            title="Unable to load Launchpad"
+            message={configError}
+            onRetry={() => void loadConfig(true)}
+          />
+        )}
       </div>
     );
 
@@ -3395,7 +3410,7 @@ export default function Launchpad({
               disabled={
                 Boolean(busy) || (!installedOnly && !source?.types.includes(id))
               }
-              onClick={() => changeType(id)}
+              onClick={() => changeType(id, target)}
             >
               {label}
             </button>
@@ -3671,13 +3686,6 @@ export default function Launchpad({
               )
             }
           />
-        ) : loading ? (
-          <StatePanel
-            variant="loading"
-            title={
-              installedOnly ? "Reading installed files…" : "Loading projects…"
-            }
-          />
         ) : failed && !visibleProjects.length ? (
           <StatePanel
             variant="error"
@@ -3688,21 +3696,6 @@ export default function Launchpad({
               if (installedOnly) void refreshInstalled();
               else reloadContent();
             }}
-          />
-        ) : visibleProjects.length === 0 ? (
-          <StatePanel
-            variant="empty"
-            icon={<Package size={27} />}
-            title={
-              installedOnly
-                ? "No installed content matches"
-                : "No projects found"
-            }
-            message={
-              installedOnly
-                ? "Installed files appear here after a scan. Try another content type or search."
-                : "Try another search, Minecraft version, or loader."
-            }
           />
         ) : (
           <>
@@ -3776,6 +3769,13 @@ export default function Launchpad({
                   "updated",
                 )}
               </div>
+              {!loading && visibleProjects.length === 0 && (
+                <p className="launchpad-empty-results" role="status">
+                  {installedOnly
+                    ? "No installed content matches"
+                    : "No projects found"}
+                </p>
+              )}
               {visibleProjects.map(({ project, entry, otherHashes }) => (
                 <article
                   className={`panel launchpad-project launchpad-installed-row${entry && selectedPaths.has(entry.path) ? " launchpad-row-selected" : ""}`}

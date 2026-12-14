@@ -85,7 +85,12 @@ const installed = (title: string, active = true, update = false) => ({
 async function catalog(
   page: Page,
   job?: Record<string, unknown>,
-  { type = "mod", platform = "curseforge", status = "offline" } = {},
+  {
+    type = "mod",
+    types = [type],
+    platform = "curseforge",
+    status = "offline",
+  } = {},
 ) {
   await page.route(/\/api\/launchpad(?:\?.*)?$/, (route) =>
     route.fulfill({
@@ -95,7 +100,7 @@ async function catalog(
             id: platform,
             name: platform === "modrinth" ? "Modrinth" : "CurseForge",
             available: true,
-            types: [type],
+            types,
             sortOptions: platform === "modrinth" ? modrinthSorts : sorts,
           },
         ],
@@ -1888,6 +1893,73 @@ test("the complete bottom toolbar shares search, sort and installed state with t
   await expect(
     page.getByRole("status", { name: "Notification", exact: true }),
   ).toHaveCount(0);
+});
+
+test("switching tabs keeps the list in place without flashing loading or empty panels", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await catalog(page, undefined, { types: ["modpack", "mod", "datapack"] });
+  const items = Array.from({ length: 10 }, (_, i) => installed(`Example ${i}`));
+  const search = Promise.withResolvers<void>();
+  const scan = Promise.withResolvers<void>();
+  await page.route("**/api/launchpad/search?**", async (route) => {
+    const mods =
+      new URL(route.request().url()).searchParams.get("type") === "mod";
+    if (mods) await search.promise;
+    const projects = mods
+      ? []
+      : items.map(({ projectId, title, platform }) => ({
+          id: projectId,
+          title,
+          platform,
+          description: "Example pack",
+        }));
+    await route.fulfill({
+      json: { projects, total: projects.length, offset: 0, limit: 10 },
+    });
+  });
+  await page.route("**/api/launchpad/installed?**", async (route) => {
+    const packs =
+      new URL(route.request().url()).searchParams.get("type") === "datapack";
+    if (packs) await scan.promise;
+    await route.fulfill({ json: { items: packs ? [] : items, warnings: [] } });
+  });
+  await page.goto("/#launchpad");
+  const panel = page.getByRole("tabpanel");
+  const geometry = () =>
+    page.evaluate(() => [
+      document.querySelector(".launchpad-toolbar")!.getBoundingClientRect().top,
+      document
+        .querySelector(".launchpad-installed-header")!
+        .getBoundingClientRect().top,
+      document
+        .querySelector(".launchpad-toolbar-bottom")!
+        .getBoundingClientRect().top,
+    ]);
+  async function switchTab(name: string) {
+    await expect(page.getByRole("article")).toHaveCount(10);
+    await page.evaluate(() => document.fonts.ready);
+    await page
+      .getByRole("tablist")
+      .evaluate((tabs) =>
+        window.scrollBy(0, tabs.getBoundingClientRect().top - 24),
+      );
+    const before = await geometry();
+    await page.getByRole("tab", { name, exact: true }).click();
+    await expect(panel).toHaveAttribute("aria-busy", "true");
+    await expect(
+      panel.locator(".state-panel, .launchpad-empty-results, article"),
+    ).toHaveCount(0);
+    expect(await geometry()).toEqual(before);
+  }
+  await switchTab("Mods");
+  search.resolve();
+  await expect(panel.getByText("No projects found")).toBeVisible();
+  await page.getByRole("switch", { name: "Show installed content" }).check();
+  await switchTab("Datapacks");
+  scan.resolve();
+  await expect(panel.getByText("No installed content matches")).toBeVisible();
 });
 
 test("selection replaces Update all in both toolbars without moving the installed list", async ({
