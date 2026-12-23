@@ -386,9 +386,13 @@ test("Launchpad updates, disables and removes a mod while its server keeps runni
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 800 });
     await page.evaluate(() => window.scrollTo(0, 0));
+    const tabs = (await page
+      .getByRole("tablist", { name: "Content type" })
+      .boundingBox())!;
     const controls = (await toolbar.boundingBox())!;
     const box = (await result.boundingBox())!;
     const list = (await results.boundingBox())!;
+    expect(controls.y - (tabs.y + tabs.height)).toBeLessThanOrEqual(20);
     expect(box.y).toBeGreaterThanOrEqual(controls.y + controls.height);
     expect(box.y + box.height).toBeLessThanOrEqual(list.y);
   }

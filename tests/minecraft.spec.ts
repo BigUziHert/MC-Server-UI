@@ -60,7 +60,7 @@ async function mockInstalledPage(page: Page, type = "mod", extra = {}) {
   );
 }
 
-test("Launchpad requests a Minecraft version and loader for installed files when the runtime is unknown", async ({
+test("Launchpad flags missing update filters without a banner when the runtime is unknown", async ({
   page,
 }) => {
   await mockInstalledPage(page, "mod", { gameVersion: "", loader: "" });
@@ -69,11 +69,9 @@ test("Launchpad requests a Minecraft version and loader for installed files when
   );
   await page.goto("/#launchpad");
   await page.getByRole("switch", { name: "Show installed content" }).check();
-  const notice = page.getByText(
-    "Choose this server’s Minecraft version and loader above to check for updates.",
-    { exact: true },
-  );
-  await expect(notice).toBeVisible();
+  await expect(
+    page.locator(".launchpad-tabs + .launchpad-toolbar"),
+  ).toBeVisible();
   const version = page.getByRole("combobox", {
     name: "Minecraft version",
     exact: true,
@@ -81,10 +79,18 @@ test("Launchpad requests a Minecraft version and loader for installed files when
   const loader = page.getByRole("combobox", { name: "Loader", exact: true });
   await expect(version).toHaveAttribute("aria-invalid", "true");
   await expect(loader).toHaveAttribute("aria-invalid", "true");
+  await expect(version).toHaveAccessibleDescription(
+    /version to check for updates/,
+  );
   await version.selectOption("1.21.1");
-  await expect(notice).toBeVisible();
+  await expect(version).toHaveAttribute("aria-invalid", "false");
+  await expect(version).toHaveAccessibleDescription("");
+  await expect(loader).toHaveAccessibleDescription(
+    /loader to check for updates/,
+  );
   await loader.selectOption("neoforge");
-  await expect(notice).toHaveCount(0);
+  await expect(loader).toHaveAttribute("aria-invalid", "false");
+  await expect(loader).toHaveAccessibleDescription("");
 });
 
 test("Launchpad retains unchanged identity through stripped local refresh and reports background completion", async ({

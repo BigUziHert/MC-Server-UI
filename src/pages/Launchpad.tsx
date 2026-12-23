@@ -771,7 +771,6 @@ export default function Launchpad({
   const [gameVersion, setGameVersion] = useState("");
   const [loader, setLoader] = useState("");
   const [status, setStatus] = useState<string | null>(null);
-  const [statusStale, setStatusStale] = useState(false);
   // Opening a catalog match filters by its identity even when the installed
   // JAR was renamed or its other catalog uses a different display name.
   const [search, setQuery] = useState<
@@ -1085,7 +1084,6 @@ export default function Launchpad({
         if (current !== session.current) return false;
         setConfig(next);
         setStatus(next.status);
-        setStatusStale(false);
         // Refresh can discover an accepted installation whose POST response was
         // lost. Older reads must not replace a newer submission, poll or action.
         if (
@@ -1301,7 +1299,6 @@ export default function Launchpad({
     manualCompletion.current = null;
     setManualRefreshing(false);
     setPendingPaths(new Set());
-    setStatusStale(false);
     setJob(null);
     setJobError("");
     setRetryError(null);
@@ -1331,13 +1328,11 @@ export default function Launchpad({
           if (current === session.current) {
             statusFailures = 0;
             setStatus(next.status);
-            setStatusStale(false);
           }
         })
         .catch(() => {
           if (current === session.current) {
             statusFailures++;
-            setStatusStale(true);
             if (statusFailures > 1) setStatus(null);
           }
         });
@@ -2639,6 +2634,9 @@ export default function Launchpad({
   const updateFiltersReady = Boolean(
     contentGameVersion && (!needsLoader || contentLoader),
   );
+  const needsUpdateTarget = installedOnly && type !== "modpack";
+  const missingVersion = needsUpdateTarget && !contentGameVersion;
+  const missingLoader = needsUpdateTarget && needsLoader && !contentLoader;
   const unavailableUpdates = updateFiltersReady
     ? entries.filter(
         (item) =>
@@ -3236,14 +3234,12 @@ export default function Launchpad({
           <select
             aria-label="Minecraft version"
             disabled={installedOnly && Boolean(config.gameVersion)}
-            aria-describedby={
-              installedOnly && !updateFiltersReady && type !== "modpack"
-                ? "launchpad-update-target"
+            aria-description={
+              missingVersion
+                ? "Choose the server’s Minecraft version to check for updates."
                 : undefined
             }
-            aria-invalid={
-              installedOnly && type !== "modpack" && !contentGameVersion
-            }
+            aria-invalid={missingVersion}
             value={installedOnly ? contentGameVersion : gameVersion}
             onChange={(event) => {
               setGameVersion(event.target.value);
@@ -3268,17 +3264,12 @@ export default function Launchpad({
               (installedOnly &&
                 Boolean(config.loader && loaders.includes(config.loader)))
             }
-            aria-describedby={
-              installedOnly && !updateFiltersReady && type !== "modpack"
-                ? "launchpad-update-target"
+            aria-description={
+              missingLoader
+                ? "Choose the server’s loader to check for updates."
                 : undefined
             }
-            aria-invalid={
-              installedOnly &&
-              needsLoader &&
-              type !== "modpack" &&
-              !contentLoader
-            }
+            aria-invalid={missingLoader}
             value={installedOnly ? contentLoader : catalogLoader}
             title={
               !installedOnly && shaderCatalogLoaderUnavailable
@@ -3361,41 +3352,6 @@ export default function Launchpad({
           </button>
         ))}
       </div>
-      {statusStale && status && (
-        <div className="launchpad-inline-notice" role="status">
-          <Info size={17} />
-          <span>
-            Reconnecting to the server. Last known status: {status}. File
-            changes are checked again before they run.
-          </span>
-        </div>
-      )}
-      {installedOnly && !updateFiltersReady && type !== "modpack" && (
-        <div
-          className="launchpad-inline-notice"
-          id="launchpad-update-target"
-          role="status"
-        >
-          <Info size={17} />
-          <span>
-            Choose this server’s Minecraft version
-            {needsLoader ? " and loader" : ""} above to check for updates.
-          </span>
-        </div>
-      )}
-      {status !== "offline" && (
-        <div className="launchpad-inline-notice">
-          <Info size={17} />
-          <div>
-            {status === "running" && liveContentChanges
-              ? type === "modpack"
-                ? "You can review modpacks while the server is running. Stop the server before confirming an installation."
-                : "You can change content while the server is running. Restart the server to load your changes."
-              : fileChangeBlock}{" "}
-            <a href="#console">Open Console</a>
-          </div>
-        </div>
-      )}
       {target === "automodpack" && (
         <div
           className="launchpad-automodpack-selector"
