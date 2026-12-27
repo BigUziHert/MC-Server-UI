@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { crc32 } from "node:zlib";
-import { installedDependencySatisfies } from "./launchpad-dependency-ranges.mjs";
+import {
+  clientOnlyForgeRequirements,
+  installedDependencySatisfies,
+} from "./launchpad-dependency-ranges.mjs";
 
 function zip(entries) {
   const chunks = [],
@@ -107,6 +110,111 @@ const nested = (archive) => [
   ],
   ["META-INF/jarjar/nested.jar", archive],
 ];
+
+const clientRequirements = (archive, loader = "neoforge", signal) =>
+  clientOnlyForgeRequirements(archive, { loader, signal });
+const fusion = dependency("[1.2.9,)", { modId: "fusion", side: "CLIENT" });
+
+test("Connected Glass 1.1.15 requires Fusion only on the client", async () => {
+  const glass = jar({
+    mods: [["connectedglass", "1.1.15"]],
+    dependencies: [
+      dependency("[1.1.17,1.2.0)", { modId: "supermartijn642corelib" }),
+      fusion,
+      dependency("[1,)", { modId: "jade", type: "optional", side: "CLIENT" }),
+    ],
+  });
+  assert.deepEqual(await clientRequirements(glass), new Set(["fusion"]));
+});
+
+test("only explicit client requirements qualify across Forge and NeoForge", async () => {
+  assert.deepEqual(
+    await clientRequirements(
+      jar({ dependencies: [{ ...fusion, type: "REQUIRED" }] }),
+    ),
+    new Set(["fusion"]),
+  );
+  const forge = (mandatory) =>
+    jar({
+      loader: "forge",
+      dependencies: [{ ...fusion, type: undefined, mandatory }],
+    });
+  for (const loader of ["forge", "neoforge"]) {
+    assert.deepEqual(
+      await clientRequirements(forge(true), loader),
+      new Set(["fusion"]),
+    );
+    for (const flag of [false, undefined, "true"])
+      assert.deepEqual(
+        await clientRequirements(forge(flag), loader),
+        new Set(),
+      );
+  }
+  for (const side of ["SERVER", "BOTH", undefined]) {
+    const mixed = jar({ dependencies: [{ ...fusion, side }, fusion] });
+    assert.deepEqual(await clientRequirements(mixed), new Set());
+  }
+});
+
+test("declared nested mods can disqualify a root client requirement", async () => {
+  const withChild = (side) =>
+    jar({
+      dependencies: [fusion],
+      extra: nested(
+        jar({
+          mods: [["child", "1.0"]],
+          dependencies: [
+            { ...fusion, side, type: undefined, versionRange: "[1.3,)" },
+            { ...fusion, modId: "nested_only" },
+          ],
+        }),
+      ),
+    });
+  assert.deepEqual(
+    await clientRequirements(withChild("CLIENT")),
+    new Set(["fusion"]),
+  );
+  for (const side of ["SERVER", "BOTH", undefined])
+    assert.deepEqual(await clientRequirements(withChild(side)), new Set());
+});
+
+test("missing, ambiguous or malformed client metadata cannot redirect dependencies", async () => {
+  const valid = jar({ dependencies: [fusion] });
+  assert.deepEqual(await clientRequirements(valid, "fabric"), new Set());
+  for (const archive of [
+    Buffer.from("broken"),
+    zip([["description.txt", "fusion"]]),
+    jar({ source: "[[mods]" }),
+    jar({ dependencies: [fusion], extra: nested(Buffer.from("broken")) }),
+    jar({ dependencies: [fusion], extra: nested(jar()) }),
+    jar({ dependencies: [fusion], mods: [["fusion", "1.2.9"]] }),
+    ...[
+      { owner: "unknown" },
+      { modId: "Fusion" },
+      { type: "sometimes" },
+      { mandatory: false },
+      { side: "client" },
+    ].map((change) =>
+      jar({ dependencies: [fusion, { ...fusion, ...change }] }),
+    ),
+  ])
+    assert.deepEqual(await clientRequirements(archive), new Set());
+});
+
+test("client dependency inspection propagates cancellation", async () => {
+  const controller = new AbortController();
+  const reason = new Error("cancel client dependency inspection");
+  const start = () =>
+    clientRequirements(
+      jar({ dependencies: [fusion] }),
+      "neoforge",
+      controller.signal,
+    );
+  const pending = start();
+  queueMicrotask(() => controller.abort(reason));
+  await assert.rejects(pending, (error) => error === reason);
+  await assert.rejects(start(), (error) => error === reason);
+});
 
 test("retained Sable 2.0.5 satisfies Ragdolls' declared [1.1.0,) requirement", async () => {
   assert.equal(

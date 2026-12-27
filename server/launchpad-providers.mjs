@@ -1646,6 +1646,7 @@ export function createCoreProviders({
           iconUrl: iconUrl(project.icon_url),
           versionName: value.name,
           files: [{ path: fileName(file.filename), ...download }],
+          serverRequired: project.server_side === "required",
           dependencies,
           warnings: [],
         };

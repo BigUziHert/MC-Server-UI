@@ -908,6 +908,10 @@ export default function Launchpad({
   const [targetVersion, setTargetVersion] = useState("");
   const [targetLoader, setTargetLoader] = useState("");
   const [plan, setPlan] = useState<Plan | null>(null);
+  const includesClientUpdates =
+    contentKey === "server:mod" &&
+    plan?.files.some((file) => file.path.startsWith("automodpack/"));
+  const mixedModPlan = useRef<string | null>(null);
   const consumedPlans = useRef(new Set<string>());
   const [cleanAccepted, setCleanAccepted] = useState(false);
   const [backupFirst, setBackupFirst] = useState(false);
@@ -1221,6 +1225,16 @@ export default function Launchpad({
     await loadConfig();
     if (currentSession === session.current) reloadContent();
   }, [loadConfig, reloadContent]);
+
+  useEffect(() => {
+    if (job?.status !== "completed" || job.planId !== mixedModPlan.current)
+      return;
+    // Reconciliation refreshes the open tab. Either folder may be in the
+    // background by the time the host finishes installing both sets of mods.
+    for (const key of ["server:mod", "automodpack:mod"])
+      if (key !== contentKey) inventoryCache.current.delete(key);
+    mixedModPlan.current = null;
+  }, [job?.status, job?.planId, contentKey]);
 
   const dismissCompletedJob = useCallback(
     (id: string) => {
@@ -2192,6 +2206,7 @@ export default function Launchpad({
     jobEpoch.current++;
     const accept = (next: Job) => {
       consumedPlans.current.add(plan.planId);
+      mixedModPlan.current = includesClientUpdates ? plan.planId : null;
       jobEpoch.current++;
       setJob(next);
       setPendingPaths(
@@ -4209,8 +4224,17 @@ export default function Launchpad({
                   </>
                 ) : plan.files.length ? (
                   <>
-                    <strong>{plan.versionName}</strong> will make these changes
-                    to this server.
+                    {includesClientUpdates ? (
+                      <>
+                        This update also replaces client-only dependencies in{" "}
+                        <strong>AutoModpack</strong>.
+                      </>
+                    ) : (
+                      <>
+                        <strong>{plan.versionName}</strong> will make these
+                        changes to this server.
+                      </>
+                    )}
                     {status === "running" &&
                       liveContentChanges &&
                       " Restart the server to load your changes."}

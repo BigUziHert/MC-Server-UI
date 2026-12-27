@@ -8300,6 +8300,7 @@ async function dependencyUpdateFixture(
     addonId = "addon",
     retainedAddons = [],
     dependencyType = "required",
+    dependencySide = "BOTH",
     request: customRequest,
   } = {},
 ) {
@@ -8350,7 +8351,7 @@ async function dependencyUpdateFixture(
                       ? `mandatory=${dependencyType === "required"}`
                       : `type="${dependencyType}"`,
                     `versionRange="${requirement}"`,
-                    'side="BOTH"',
+                    `side="${dependencySide}"`,
                   ]
                 : []),
             ].join("\n"),
@@ -8455,6 +8456,59 @@ async function dependencyUpdateFixture(
       ],
     },
   };
+}
+
+for (const scenario of ["compatible", "outside range", "pinned"]) {
+  test(`a Modrinth client-only dependency is checked for an AutoModpack update (${scenario})`, async (t) => {
+    const f = await dependencyUpdateFixture(t, {
+      dependencySide: "CLIENT",
+      nextRange: scenario === "outside range" ? "[1,2)" : "[1,)",
+      request: async (url) => {
+        if (new URL(url).pathname === "/v2/project/project")
+          return Response.json({
+            id: "project",
+            project_type: "mod",
+            title: "Client library",
+            server_side: "unsupported",
+          });
+      },
+    });
+    const folder = "automodpack/host-modpack/main/mods";
+    await fs.mkdir(path.join(f.serverDir, folder), { recursive: true });
+    await fs.rename(
+      path.join(f.serverDir, "mods/old.jar"),
+      path.join(f.serverDir, folder, "old.jar"),
+    );
+    f.versions.new.environment = "client_only";
+    f.versions.addon2.dependencies = [
+      {
+        project_id: "project",
+        version_id: scenario === "pinned" ? "old" : null,
+        dependency_type: "required",
+      },
+    ];
+    const plan = await f.service.preview({
+      ...selection,
+      ...f.bulk.updates[1],
+    });
+    const linked = scenario === "compatible";
+    assert.deepEqual(
+      plan.files.map((file) => file.path),
+      ["mods/addon-new.jar", ...(linked ? [`${folder}/new.jar`] : [])],
+    );
+    if (!linked) assert.match(plan.warnings.join(" "), /client/i);
+    const job = await finish(f.service, {
+      planId: plan.planId,
+      confirmed: true,
+    });
+    assert.equal(job.status, "completed", job.error);
+    assert.deepEqual(await fs.readdir(path.join(f.serverDir, "mods")), [
+      "addon-new.jar",
+    ]);
+    assert.deepEqual(await fs.readdir(path.join(f.serverDir, folder)), [
+      linked ? "new.jar" : "old.jar",
+    ]);
+  });
 }
 
 test("update review overlaps candidate downloads, preserves plan order and verifies SHA-1 plus SHA-512 in one read", async (t) => {

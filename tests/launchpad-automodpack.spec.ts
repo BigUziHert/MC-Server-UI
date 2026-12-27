@@ -629,6 +629,71 @@ test("browsing AutoModpack Mods lets a catalog reader manage the matching file i
   expect(state.writes).toEqual([]);
 });
 
+test("a server update shows the AutoModpack replacement and clears its old inventory", async ({
+  page,
+}) => {
+  const state = await catalog(page);
+  const oldClient = "automodpack/host-modpack/main/mods/previous.jar";
+  state.inventories.set("automodpack:mod", [item(oldClient)]);
+  state.inventories.set("server:mod", [
+    { ...item("mods/glass.jar", "2.0"), projectId: "glass", title: "Glass" },
+  ]);
+  await page.route("**/api/launchpad/updates/preview", (route) =>
+    route.fulfill({
+      json: {
+        planId: "mixed-mods",
+        title: "Glass",
+        versionName: "Reviewed together",
+        expiresAt: "2099-01-01",
+        files: [
+          { path: "mods/glass.jar", size: 100, action: "replace" },
+          {
+            path: state.folder("mod"),
+            previousPath: oldClient,
+            size: 100,
+            action: "replace",
+          },
+        ],
+        warnings: [],
+      },
+    }),
+  );
+  await page.goto("/#launchpad");
+  const auto = page.getByRole("tab", { name: "AutoModpack", exact: true });
+  await auto.click();
+  await page.getByRole("switch", { name: "Show installed content" }).check();
+  const client = page.getByRole("article", {
+    name: project.title,
+    exact: true,
+  });
+  await expect(client).toContainText(oldClient);
+  await page.getByRole("tab", { name: "Mods", exact: true }).click();
+  await page.getByRole("button", { name: "Update all", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("client-only dependencies in AutoModpack");
+  await expect(dialog).toContainText("mods/glass.jar");
+  await expect(dialog).toContainText(state.folder("mod"));
+  await expect(dialog).toContainText(`Replaces ${oldClient}`);
+  await dialog.getByRole("button", { name: "Confirm installation" }).click();
+  await expect(page.getByText("Installation completed")).toBeVisible();
+
+  // An old client row must not be actionable while the new inventory loads.
+  let held: Route | undefined;
+  await page.route("**/api/launchpad/installed?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("target") === "automodpack" && params.has("local")) {
+      held = route;
+      return;
+    }
+    return route.fallback();
+  });
+  await auto.click();
+  await expect.poll(() => Boolean(held)).toBe(true);
+  await expect(client).toHaveCount(0);
+  await held!.fallback();
+  await expect(client).toContainText(state.folder("mod"));
+});
+
 test("refreshing the Mods catalog clears the AutoModpack badge after the staged file is removed", async ({
   page,
 }) => {

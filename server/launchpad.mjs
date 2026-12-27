@@ -15,6 +15,7 @@ import { createCoreProviders } from "./launchpad-providers.mjs";
 import { safeInstallPath, unpackProviderZip } from "./launchpad-archives.mjs";
 import { inspectBundledDependencies } from "./launchpad-bundled.mjs";
 import {
+  clientOnlyForgeRequirements,
   inspectForgeDependency,
   installedDependencySatisfies,
 } from "./launchpad-dependency-ranges.mjs";
@@ -933,6 +934,8 @@ export async function createLaunchpad(ctx) {
         `${folder === reviewedFolder && changed ? `${folder}/${changed}` : "Installed content"} changed since review. Refresh installed files and review the installation again.`,
       );
     }
+    if (plan.clientReview)
+      await assertReviewedInventory(plan.clientReview, signal);
     if (plan.reusedDependencies?.length) {
       await assertReviewedInventory(
         {
@@ -2352,12 +2355,20 @@ export async function createLaunchpad(ctx) {
           : null,
     };
   }
-  async function resolveTree(input, stage, local, shared) {
-    const rootIsActive = !projectFiles(local, input).some(
-      (item) => item.active === false,
-    );
+  async function resolveTree(
+    input,
+    stage,
+    local,
+    shared,
+    clients,
+    rootRelease,
+  ) {
+    const installedRoots = projectFiles(local, input);
+    const rootIsActive = !installedRoots.some((item) => item.active === false);
     const files = [],
       warnings = [],
+      clientDependencies = [],
+      clientRequirements = new WeakMap(),
       unavailableDependencies = [],
       recoveredDependencies = new Set(),
       attempted = new Set(),
@@ -2441,6 +2452,83 @@ export async function createLaunchpad(ctx) {
       }
       await verifyStaged(file, stage, input.signal);
       return file.stagedPath;
+    }
+    async function sideArchive(file, project, hosts, inventory = local) {
+      // The same release may already be installed under a different name.
+      // Never download it again just to read its loader metadata.
+      if (!file.stagedPath && file.size <= 64 * 1024 ** 2) {
+        const [algorithm, expected] = strongestHash(file.hashes);
+        const existing = inventory.find(
+          (item) =>
+            item.sha512 &&
+            item.size === file.size &&
+            (algorithm === "sha512"
+              ? item.sha512 === expected
+              : item.path === file.path ||
+                item.path === `mods/${file.path}` ||
+                inCatalog(item, project.platform).projectId ===
+                  project.projectId),
+        );
+        if (
+          existing &&
+          (algorithm === "sha512" ||
+            (await fileHash(
+              await safePath(serverDir, existing.path),
+              algorithm,
+              input.signal,
+            )) === expected)
+        )
+          return readVerifiedInstalled(existing, file, () =>
+            error(409, `${existing.path} changed during review.`),
+          );
+      }
+      try {
+        return await archiveForCompatibility(file, hosts);
+      } catch (cause) {
+        // A failed JAR download isn't a missing catalog entry.
+        if (cause.status === 404)
+          throw error(
+            502,
+            `Could not download ${file.path} to check its dependencies.`,
+          );
+        throw cause;
+      }
+    }
+    async function parentClientRequirements(parent) {
+      if (!clientRequirements.has(parent)) {
+        const source = await sideArchive(parent, parent, parent.hosts);
+        clientRequirements.set(
+          parent,
+          source ? await clientOnlyForgeRequirements(source, input) : new Set(),
+        );
+      }
+      return clientRequirements.get(parent);
+    }
+    async function clientRequirement(value, result, found, parentFiles) {
+      // CurseForge's "required" relationship has no side. Prove the edge
+      // using the selected parent's declaration and the child's root mod ID.
+      if (
+        input.target !== "server" ||
+        input.type !== "mod" ||
+        !["forge", "neoforge"].includes(input.loader) ||
+        result.serverRequired ||
+        result.archive ||
+        result.files?.length !== 1 ||
+        parentFiles?.length !== 1
+      )
+        return;
+      const requirements = await parentClientRequirements(parentFiles[0]);
+      if (!requirements.size) return;
+      const [file] = result.files;
+      const inventory = (await clients()).identified.items;
+      const source = await sideArchive(file, value, found.downloadHosts, [
+        ...local,
+        ...inventory,
+      ]);
+      if (!source) return;
+      const { ids } = await inspectForgeDependency(source, input);
+      if (ids.length !== 1 || !requirements.has(ids[0])) return;
+      return { id: ids[0], file };
     }
     async function checkParentRange(parentFiles, source, fail) {
       if (parentFiles?.length !== 1) throw fail();
@@ -2643,10 +2731,23 @@ export async function createLaunchpad(ctx) {
       let result;
       let reused = false;
       let recoveringDependency = false;
-      const skipClientDependency = (title) => {
-        warnings.push(
-          `Skipped ${title || value.projectId}, required by ${requiredBy}: ${found.name} marks it as client-only content.`,
-        );
+      const pinnedVersion = value.versionId;
+      const skipClientDependency = (title, requirement) => {
+        const warning = requirement
+          ? `${requiredBy} requires ${title || value.projectId} only on clients. Manage it in AutoModpack → Mods.`
+          : `Skipped ${title || value.projectId}, required by ${requiredBy}: ${found.name} marks it as client-only content.`;
+        if (!rootIsActive || !installedRoots.length) {
+          warnings.push(warning);
+          return;
+        }
+        clientDependencies.push({
+          platform: value.platform,
+          projectId: value.projectId,
+          pinnedVersion,
+          warning,
+          requirement,
+          parentPath: parentFiles?.length === 1 ? parentFiles[0].path : null,
+        });
       };
       try {
         if (!value.projectId && value.versionId && found.version)
@@ -2678,23 +2779,16 @@ export async function createLaunchpad(ctx) {
             );
         }
         const key = `${value.platform}:${value.projectId}`;
-        if (depth && rootIsActive) {
-          const inactive = projectFiles(local, value).find(
-            (item) => item.active === false,
-          );
-          if (inactive)
-            throw error(
-              409,
-              `${inactive.title || inactive.path} is disabled but is required by ${requiredBy || "this mod"}. Enable it before reviewing this installation.`,
-            );
-        }
         if (
           visited.get(key) === String(value.versionId) &&
           !preservedDependencies.has(key)
         )
           return;
         try {
-          result = await found.resolve({ ...value, stage });
+          result =
+            !depth && rootRelease
+              ? rootRelease
+              : await found.resolve({ ...value, stage });
         } catch (cause) {
           // Only the selected dependency's metadata can exclude it. A failure
           // while verifying a different installed release must still block.
@@ -2728,9 +2822,32 @@ export async function createLaunchpad(ctx) {
             ...value,
             expectedVersionNumber: compatible.version,
           });
-          if (key !== `${input.platform}:${input.projectId}`)
-            recoveredDependencies.add(key);
         }
+        if (depth) {
+          const requirement = await clientRequirement(
+            value,
+            result,
+            found,
+            parentFiles,
+          );
+          if (requirement) {
+            skipClientDependency(result.title, requirement);
+            return;
+          }
+          const inactive =
+            rootIsActive &&
+            projectFiles(local, value).find((item) => item.active === false);
+          if (inactive)
+            throw error(
+              409,
+              `${inactive.title || inactive.path} is disabled but is required by ${requiredBy || "this mod"}. Enable it before reviewing this installation.`,
+            );
+        }
+        if (
+          recoveringDependency &&
+          key !== `${input.platform}:${input.projectId}`
+        )
+          recoveredDependencies.add(key);
         if (
           depth &&
           key !== `${input.platform}:${input.projectId}` &&
@@ -2882,6 +2999,7 @@ export async function createLaunchpad(ctx) {
       url: rootMetadata.projectUrl ?? projectUrl(rootResult.url),
       files,
       warnings,
+      clientDependencies,
       unavailableDependencies,
       recoveredDependencies,
       reusedDependencies: [...reusedDependencies.values()],
@@ -3449,6 +3567,159 @@ export async function createLaunchpad(ctx) {
     );
     return task;
   }
+  async function matchesClientRequirements(input, target, parents, files) {
+    const { loader, signal } = input;
+    if (!["forge", "neoforge"].includes(loader)) return true;
+    if (parents.some((dep) => dep.requirement)) {
+      const { ids } = await inspectForgeDependency(target, input);
+      if (
+        ids.length !== 1 ||
+        parents.some((dep) => dep.requirement && ids[0] !== dep.requirement.id)
+      )
+        return false;
+    }
+    for (const dep of parents) {
+      const parent = files.find((file) => file.path === dep.parentPath);
+      const source = parent?.installedPath
+        ? await safePath(serverDir, parent.installedPath)
+        : parent?.stagedPath;
+      if (
+        !source ||
+        !(await installedDependencySatisfies(source, target, {
+          loader,
+          signal,
+          includeClient: true,
+        }))
+      )
+        return false;
+    }
+    return true;
+  }
+  // Limit linked updates to verified, active client copies. Resolve each
+  // offer just as in AutoModpack, including any alternate catalog identity.
+  async function clientUpdates(
+    { input, inventorySnapshot, identified },
+    dependencies,
+    stage,
+    result,
+  ) {
+    const { signal } = input;
+    const requests = new Map();
+    const byPath = new Map(identified.items.map((item) => [item.path, item]));
+    for (const dep of dependencies) {
+      // Another selected mod may require this project on the server.
+      if (projectFiles(result.files, dep).length) continue;
+      const matches = projectFiles(identified.items, dep);
+      const item = matches.length === 1 && byPath.get(matches[0].path);
+      if (!item?.sha512 || item.active === false || item.duplicates?.length) {
+        result.warnings.push(dep.warning);
+        continue;
+      }
+      if (!requests.has(item)) requests.set(item, []);
+      requests.get(item).push(dep);
+    }
+    if (!requests.size) return;
+    if (requests.size > 50)
+      throw error(
+        400,
+        "This selection includes more than 50 AutoModpack updates. Review fewer mods together.",
+      );
+    await checkUpdates(input, [...requests.keys()], result.warnings);
+    const clientStage = path.join(stage, "automodpack");
+    await fs.mkdir(clientStage);
+    const roots = [],
+      releases = [];
+    let bytes = 0;
+    for (const [item, parents] of requests) {
+      signal.throwIfAborted();
+      if (item.updateCheck !== "checked") {
+        result.warnings.push(
+          `Could not verify an AutoModpack update for ${item.path}. Review it in AutoModpack → Mods.`,
+        );
+        continue;
+      }
+      if (!item.update) continue;
+      const { platform, projectId } = item.updateSource ?? item;
+      const root = {
+        ...input,
+        platform,
+        projectId,
+        versionId: item.update.id,
+        replacePath: item.path,
+      };
+      if (
+        parents.some(
+          (dep) =>
+            dep.pinnedVersion &&
+            (platform !== dep.platform || root.versionId !== dep.pinnedVersion),
+        )
+      ) {
+        result.warnings.push(
+          `Left ${item.path} unchanged because a mod requires a specific client release.`,
+        );
+        continue;
+      }
+      const found = await provider(platform);
+      const rootStage = path.join(clientStage, `item-${roots.length}`);
+      await fs.mkdir(rootStage, { recursive: true });
+      const release = await found.resolve({ ...root, stage: rootStage });
+      if (release.archive || release.files?.length !== 1)
+        throw error(
+          409,
+          `Could not verify a single replacement for ${item.path}.`,
+        );
+      const [file] = release.files;
+      const target = path.join(rootStage, `client-${randomUUID()}.jar`);
+      if ((bytes += file.size ?? maxPackageFileSize) > 2 * 1024 ** 3)
+        throw error(
+          400,
+          "This installation exceeds the 2 GB total size limit.",
+        );
+      // A side check may already have fetched this exact release. Reuse
+      // only matching verified bytes, never a filename or project title.
+      const inspected = parents
+        .map((dep) => dep.requirement?.file)
+        .find(
+          (candidate) =>
+            candidate?.stagedPath &&
+            isDeepStrictEqual(
+              strongestHash(candidate.hashes),
+              strongestHash(file.hashes),
+            ),
+        );
+      if (inspected)
+        await fs.copyFile(
+          inspected.stagedPath,
+          target,
+          fs.constants.COPYFILE_EXCL,
+        );
+      else
+        await downloadVerified(file, target, found.downloadHosts, request, {
+          signal,
+          curseforgeKey: key,
+        });
+      file.stagedPath = target;
+      await verifyStaged(file, rootStage, signal);
+      if (
+        !(await matchesClientRequirements(input, target, parents, result.files))
+      ) {
+        result.warnings.push(
+          `Could not verify that the newer version of ${item.path} meets all client requirements. Review it in AutoModpack → Mods.`,
+        );
+        continue;
+      }
+      roots.push(root);
+      releases.push(release);
+    }
+    if (roots.length)
+      return {
+        roots,
+        releases,
+        stage: clientStage,
+        inventorySnapshot,
+        identified,
+      };
+  }
   async function preparePreview(raw) {
     if (closing) throw error(503, "Launchpad is shutting down.");
     if (active || preparingInstall || removal.busy || activation.busy)
@@ -3497,33 +3768,54 @@ export async function createLaunchpad(ctx) {
           };
         })
       : [{ ...selection(raw, true), replacePath: raw.replacePath }];
-    const rootKeys = roots.map(
-      (value) => `${value.platform}:${value.projectId}`,
-    );
-    if (new Set(rootKeys).size !== roots.length)
-      throw error(
-        400,
-        "Choose each installed project only once in an update review.",
-      );
     const input = roots[0];
     input.signal.throwIfAborted();
     await assertCompatibility(input);
-    const found = await provider(input.platform);
     const planId = randomUUID();
     const stage = await privatePath(planId);
     await fs.mkdir(stage);
-    try {
+    let clientInventory;
+    const clients = () =>
+      (clientInventory ??= (async () => {
+        const { gameVersion, loader, signal } = input;
+        const target = {
+          type: "mod",
+          target: "automodpack",
+          gameVersion,
+          loader,
+          signal,
+        };
+        return {
+          input: target,
+          inventorySnapshot: await snapshotInventory(
+            "mod",
+            signal,
+            target.target,
+          ),
+          identified: await installed(target, "exact"),
+        };
+      })());
+    async function reviewTarget(roots, bulk, stage, client) {
+      const input = roots[0];
+      const found = await provider(input.platform);
+      const rootKeys = roots.map(
+        (value) => `${value.platform}:${value.projectId}`,
+      );
+      if (new Set(rootKeys).size !== roots.length)
+        throw error(
+          400,
+          "Choose each installed project only once in an update review.",
+        );
       // Capture before identification: new paths must not silently expand an
       // approved replacement, even when another client uploads the same project.
-      const inventorySnapshot = await snapshotInventory(
-        input.type,
-        input.signal,
-        input.target,
-      );
+      const inventorySnapshot =
+        client?.inventorySnapshot ??
+        (await snapshotInventory(input.type, input.signal, input.target));
       const identified =
-        input.type === "modpack"
+        client?.identified ??
+        (input.type === "modpack"
           ? { items: [], warnings: [] }
-          : await installed(input, "exact");
+          : await installed(input, "exact"));
       const local = identified.items;
       let shared;
       if (input.target === "automodpack" && input.type === "mod") {
@@ -3606,8 +3898,15 @@ export async function createLaunchpad(ctx) {
         roots,
         async (root, index) => {
           const rootStage = bulk ? path.join(stage, `item-${index}`) : stage;
-          if (bulk) await fs.mkdir(rootStage);
-          const tree = await resolveTree(root, rootStage, local, shared);
+          if (bulk && !client) await fs.mkdir(rootStage);
+          const tree = await resolveTree(
+            root,
+            rootStage,
+            local,
+            shared,
+            clients,
+            client?.releases[index],
+          );
           if (bulk && tree.archive)
             throw error(
               400,
@@ -3792,6 +4091,11 @@ export async function createLaunchpad(ctx) {
             file.path += ".disabled";
           const target = await safePath(serverDir, file.path);
           const current = await statOrNull(target);
+          if (client && current && oldPath !== file.path)
+            throw error(
+              409,
+              `Another file already occupies ${file.path}. Review it in AutoModpack before updating.`,
+            );
           if (current && !current.isFile())
             throw error(
               409,
@@ -3895,19 +4199,81 @@ export async function createLaunchpad(ctx) {
         }
       await verifyModReplacements(input, stage, local, files, result.warnings);
       await inspectUnavailableDependencies(result, input, stage);
-      await assertReviewedInventory(
-        { input, inventorySnapshot, ...sharedReview },
-        input.signal,
-      );
+      return {
+        result,
+        files,
+        unchanged,
+        runtime,
+        review: { input, inventorySnapshot, ...sharedReview },
+        clientDependencies: trees.flatMap((tree) => tree.clientDependencies),
+      };
+    }
+    try {
+      const { result, files, unchanged, runtime, review, clientDependencies } =
+        await reviewTarget(roots, bulk, stage);
+      if (clientDependencies.length && files.length) {
+        const client = await clientUpdates(
+          await clients(),
+          clientDependencies,
+          stage,
+          result,
+        );
+        if (client) {
+          const linked = await reviewTarget(
+            client.roots,
+            true,
+            client.stage,
+            client,
+          );
+          // A client dependency cannot reuse a server file that this same
+          // transaction replaces, or install a second copy of a new library.
+          const changing = new Set(
+            files.flatMap((file) => [file.path, file.previous?.path]),
+          );
+          if (
+            linked.review.reusedDependencies?.some((item) =>
+              changing.has(item.path),
+            ) ||
+            linked.files.some((file) => projectFiles(files, file).length)
+          ) {
+            result.warnings.push(
+              "The client updates share dependencies with these server changes. Review them in AutoModpack after updating the server mods.",
+            );
+          } else {
+            files.push(...linked.files);
+            unchanged.push(...linked.unchanged);
+            review.clientReview = linked.review;
+            result.warnings.push(...linked.result.warnings);
+            result.unavailableDependencies.push(
+              ...linked.result.unavailableDependencies,
+            );
+            result.bundledDependencies.push(
+              ...linked.result.bundledDependencies,
+            );
+            if (files.length + unchanged.length > 10000)
+              throw error(
+                400,
+                "This update selection contains too many files.",
+              );
+            if (
+              files.reduce((total, file) => total + (file.size ?? 0), 0) >
+              2 * 1024 ** 3
+            )
+              throw error(
+                400,
+                "This installation exceeds the 2 GB total size limit.",
+              );
+          }
+        }
+      }
+      await assertReviewedInventory(review, input.signal);
       const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
       const plan = {
         id: planId,
-        input,
         stage,
         files,
         unchanged,
-        inventorySnapshot,
-        ...sharedReview,
+        ...review,
         title: result.title,
         url: result.url,
         iconUrl: result.iconUrl,

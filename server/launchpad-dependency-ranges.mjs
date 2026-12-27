@@ -283,6 +283,115 @@ export async function inspectForgeDependency(archive, { loader, signal } = {}) {
   return result;
 }
 
+// Visit the root before its declared JarJar children. Ownership is local to
+// each manifest, while mod IDs must remain unambiguous across the whole JAR.
+async function visitForgeRequirements(
+  archive,
+  { loader, signal, includeClient, metadataOnly },
+  visit,
+) {
+  const parentIds = new Set();
+  await inspectBundledDependencies(archive, {
+    loader,
+    signal,
+    metadataOnly,
+    visitMetadata(metadata, { depth, serverCompatible }) {
+      const model = modMetadata(metadata, loader);
+      if (
+        !model ||
+        (!includeClient &&
+          (!serverCompatible ||
+            (loader === "forge" && model.value.clientSideOnly === true)))
+      ) {
+        if (!depth) unverifiable();
+        return;
+      }
+      const { value, ids, modern } = model;
+      for (const id of ids) {
+        if (parentIds.has(id)) unverifiable();
+        parentIds.add(id);
+      }
+      if (value.dependencies !== undefined && !object(value.dependencies))
+        unverifiable();
+      for (const [owner, dependencies] of Object.entries(
+        value.dependencies ?? {},
+      )) {
+        if (!ids.has(owner) || !Array.isArray(dependencies)) unverifiable();
+        for (const dependency of dependencies) {
+          if (!object(dependency)) unverifiable();
+          const id = identifier(dependency.modId);
+          if (
+            dependency.side !== undefined &&
+            !["BOTH", "CLIENT", "SERVER"].includes(dependency.side)
+          )
+            unverifiable();
+          let type;
+          if (modern) {
+            // NeoForge accepts dependency types in any case.
+            type = (dependency.type ?? "required").toLowerCase();
+            if (
+              !["required", "optional", "incompatible", "discouraged"].includes(
+                type,
+              )
+            )
+              unverifiable();
+          } else {
+            if (typeof dependency.mandatory !== "boolean") unverifiable();
+            type = dependency.mandatory ? "required" : "optional";
+          }
+          if (!includeClient && dependency.side === "CLIENT") continue;
+          visit({ id, type, dependency, depth, modern });
+        }
+      }
+    },
+  });
+  signal?.throwIfAborted();
+  return parentIds;
+}
+
+/** Only a root mod can establish a client-only requirement. A bundled mod
+ * may still need it on the server. Check version ranges separately when
+ * deciding whether to replace a client's existing copy.
+ */
+export async function clientOnlyForgeRequirements(
+  parentArchive,
+  { loader, signal } = {},
+) {
+  signal?.throwIfAborted();
+  if (loader !== "forge" && loader !== "neoforge") return new Set();
+  const clients = new Set();
+  const blocked = new Set();
+  try {
+    const provided = await visitForgeRequirements(
+      parentArchive,
+      { loader, signal, includeClient: true, metadataOnly: true },
+      ({ id, type, dependency, depth, modern }) => {
+        // Conflicting Forge and NeoForge flags cannot establish sidedness.
+        if (
+          modern
+            ? dependency.mandatory !== undefined &&
+              dependency.mandatory !== (type === "required")
+            : dependency.type !== undefined && dependency.type !== type
+        )
+          unverifiable();
+        if (type === "optional") return;
+        if (type !== "required" || dependency.side !== "CLIENT") {
+          blocked.add(id);
+          return;
+        }
+        if (!depth) clients.add(id);
+      },
+    );
+    for (const id of clients)
+      if (provided.has(id) || blocked.has(id)) clients.delete(id);
+    return clients;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error?.name === "AbortError") throw error;
+    return new Set();
+  }
+}
+
 /** Prove that a retained Forge/NeoForge JAR satisfies this parent's declared
  * dependency ranges. This is not a general mod compatibility check: the caller
  * must already establish the installed project's identity and target runtime.
@@ -322,76 +431,21 @@ export async function installedDependencySatisfies(
       },
     });
     if (!installed.size) return false;
-    let recognized = false,
-      required = 0;
-    const parentIds = new Set();
-    await inspectBundledDependencies(parentArchive, {
-      loader,
-      signal,
-      visitMetadata(metadata, { depth, serverCompatible }) {
-        const model = modMetadata(metadata, loader);
-        if (!model) return;
-        const { value, ids, modern } = model;
-        if (!depth) recognized = true;
-        if (
-          !includeClient &&
-          (!serverCompatible ||
-            (loader === "forge" && value.clientSideOnly === true))
-        ) {
-          if (!depth) unverifiable();
-          return;
-        }
-        for (const id of ids) {
-          if (parentIds.has(id)) unverifiable();
-          parentIds.add(id);
-        }
-        if (value.dependencies !== undefined && !object(value.dependencies))
+    let required = 0;
+    await visitForgeRequirements(
+      parentArchive,
+      { loader, signal, includeClient },
+      ({ id, type, dependency }) => {
+        if (!installed.has(id)) return;
+        // Optional requirements also apply when the dependency is present.
+        // Do not prove retention against a declared conflict or warning.
+        if (type !== "required" && type !== "optional") unverifiable();
+        if (!permittedByRange(installed.get(id), dependency.versionRange))
           unverifiable();
-        for (const [owner, dependencies] of Object.entries(
-          value.dependencies ?? {},
-        )) {
-          if (!ids.has(owner) || !Array.isArray(dependencies)) unverifiable();
-          for (const dependency of dependencies) {
-            if (!object(dependency)) unverifiable();
-            const id = identifier(dependency.modId);
-            if (
-              dependency.side !== undefined &&
-              !["BOTH", "CLIENT", "SERVER"].includes(dependency.side)
-            )
-              unverifiable();
-            let type;
-            if (modern) {
-              type = dependency.type ?? "required";
-              if (
-                ![
-                  "required",
-                  "optional",
-                  "incompatible",
-                  "discouraged",
-                ].includes(type)
-              )
-                unverifiable();
-            } else {
-              if (typeof dependency.mandatory !== "boolean") unverifiable();
-              type = dependency.mandatory ? "required" : "optional";
-            }
-            if (
-              (!includeClient && dependency.side === "CLIENT") ||
-              !installed.has(id)
-            )
-              continue;
-            // Optional requirements also apply when the dependency is present.
-            // Do not prove retention against a declared conflict or warning.
-            if (type !== "required" && type !== "optional") unverifiable();
-            if (!permittedByRange(installed.get(id), dependency.versionRange))
-              unverifiable();
-            if (type === "required") required++;
-          }
-        }
+        if (type === "required") required++;
       },
-    });
-    signal?.throwIfAborted();
-    return recognized && required > 0;
+    );
+    return required > 0;
   } catch (error) {
     signal?.throwIfAborted();
     if (error?.name === "AbortError") throw error;

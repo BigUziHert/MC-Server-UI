@@ -46,12 +46,12 @@ version="${version}"
 displayName="${modId}"
 ${dependencies
   .map(
-    ({ projectId: dependency, range }) => `
+    ({ projectId: dependency, range, side = "BOTH" }) => `
 [[dependencies.${modId}]]
 modId="${modIds[dependency] ?? dependency}"
 type="required"
 versionRange="${range}"
-side="BOTH"
+side="${side}"
 `,
   )
   .join("")}`),
@@ -161,7 +161,7 @@ async function fixture(
           },
         ],
         dependencies: dependencies(input.projectId).map(
-          ({ range, ...dependency }) => dependency,
+          ({ range, side, ...dependency }) => dependency,
         ),
       };
     },
@@ -237,6 +237,140 @@ async function finish(service, review, expected = "completed") {
 const planned = (review) => review.files.map((file) => file.path).sort();
 const inventory = async (service, target) =>
   (await service.installed({ ...selection(), target, local: true })).items;
+
+const library = "c7Q8mZ2x";
+const serverRoots = ["connectedglass", "the_bumblezone"];
+async function serverUpdate(t, client = staged(library), side = "CLIENT") {
+  const state = await fixture(
+    t,
+    [...serverRoots.map((id) => regular(id)), ...(client ? [client] : [])],
+    {
+      // The catalog requires an unpinned project. Only the JARs identify
+      // which loader mod it provides and which side needs it.
+      graph: {
+        connectedglass: [{ projectId: library, range: "[1,)", side }],
+        the_bumblezone: [],
+        [library]: [],
+      },
+      modIds: { [library]: "fusion" },
+    },
+  );
+  const review = await state.service.previewUpdates({
+    ...selection(),
+    target: "server",
+    updates: serverRoots.map((projectId) => ({
+      platform: "fixture",
+      projectId,
+      versionId: "2",
+      replacePath: regular(projectId).path,
+    })),
+  });
+  return { ...state, review };
+}
+
+test("bulk server updates replace Connected Glass and The Bumblezone in Mods and Fusion in AutoModpack", async (t) => {
+  const { service, serverDir, artifacts, review } = await serverUpdate(t);
+  const serverPaths = serverRoots.map((id) => regular(id, "2").path);
+  const clientPath = staged(library, "2").path;
+  assert.deepEqual(planned(review), [clientPath, ...serverPaths]);
+  assert.ok(review.files.every((file) => file.action === "replace"));
+  assert.equal(
+    review.files.find((file) => file.path === clientPath).previousPath,
+    staged(library).path,
+  );
+  await finish(service, review);
+  for (const [target, paths] of [
+    ["server", serverPaths],
+    ["automodpack", [clientPath]],
+  ]) {
+    const items = await inventory(service, target);
+    assert.deepEqual(items.map((item) => item.path).sort(), paths);
+    for (const item of items) {
+      assert.equal(item.versionId, "2");
+      assert.deepEqual(
+        await fs.readFile(path.join(serverDir, item.path)),
+        artifacts.get(`${item.projectId}:2`).bytes,
+      );
+    }
+  }
+});
+
+for (const [status, client] of [
+  ["absent", null],
+  ["disabled", staged(library, "1", true)],
+  ["current", staged(library, "2")],
+])
+  test(`a server update skips a client dependency that is ${status} in AutoModpack`, async (t) => {
+    const { review } = await serverUpdate(t, client);
+    assert.deepEqual(
+      planned(review),
+      serverRoots.map((id) => regular(id, "2").path),
+    );
+  });
+
+for (const side of ["SERVER", "BOTH"])
+  test(`an AutoModpack copy cannot satisfy a ${side} dependency in regular Mods`, async (t) => {
+    const { review } = await serverUpdate(t, staged(library), side);
+    assert.deepEqual(
+      planned(review),
+      [...serverRoots, library].map((id) => regular(id, "2").path).sort(),
+    );
+  });
+
+test("an AutoModpack inventory change after a mixed review prevents all replacements", async (t) => {
+  const { service, serverDir, review } = await serverUpdate(t);
+  await fs.writeFile(path.join(serverDir, folder, "added.jar"), "new");
+  const job = await finish(service, review, "failed");
+  assert.match(job.error, /changed|review/i);
+  assert.deepEqual(
+    (await fs.readdir(path.join(serverDir, "mods"))).sort(),
+    serverRoots.map((id) => `${id}-1.jar`),
+  );
+  assert.deepEqual((await fs.readdir(path.join(serverDir, folder))).sort(), [
+    "added.jar",
+    `${library}-1.jar`,
+  ]);
+});
+
+for (const supplied of [true, false])
+  test(`a linked client update avoids duplicating a ${supplied ? "compatible" : "new"} server dependency`, async (t) => {
+    const shared = { projectId: "sharedlib", versionId: "2", range: "[1,)" };
+    const { service } = await fixture(
+      t,
+      [
+        regular("glass"),
+        staged(library),
+        ...(supplied ? [regular("sharedlib")] : []),
+      ],
+      {
+        graph: {
+          glass: [
+            { projectId: library, range: "[1,)", side: "CLIENT" },
+            ...(supplied ? [] : [shared]),
+          ],
+          [library]: [shared],
+          sharedlib: [],
+        },
+        modIds: { [library]: "fusion" },
+      },
+    );
+    const review = await service.preview(
+      selection("glass", "2", {
+        target: "server",
+        replacePath: regular("glass").path,
+      }),
+    );
+    assert.deepEqual(
+      planned(review),
+      [
+        regular("glass", "2").path,
+        supplied ? staged(library, "2").path : regular("sharedlib", "2").path,
+      ].sort(),
+    );
+    if (!supplied)
+      assert.match(review.warnings.join(" "), /share dependencies/);
+    await finish(service, review);
+  });
 
 test("AutoModpack updates reuse regular WATUT and transitive CoroUtil without adding them to its inventory", async (t) => {
   const { service, serverDir, artifacts, downloads } = await fixture(t, [
